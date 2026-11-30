@@ -1044,6 +1044,13 @@ def _status_activity(
     return "unknown"
 
 
+def _planner_last_result(config: dict) -> str:
+    cfg = {**PLANNER_DEFAULT_CONFIG, **config}
+    if planner.last_result and planner.last_result != "Never run":
+        return planner.last_result
+    return str(cfg.get("last_plan_result") or "Never run")
+
+
 def _planner_public_state(config: dict) -> str:
     cfg = {**PLANNER_DEFAULT_CONFIG, **config}
     if cfg.get("winter_mode"):
@@ -1052,12 +1059,18 @@ def _planner_public_state(config: dict) -> str:
         return "idle"
     if getattr(planner, "_planning", False):
         return "running"
+    if (
+        not cfg.get("available_windows")
+        or cfg.get("location_lat") is None
+        or cfg.get("location_lon") is None
+    ):
+        return "invalid_setup"
 
-    result = str(planner.last_result or cfg.get("last_plan_result") or "Never run")
+    result = _planner_last_result(cfg)
     lowered = result.lower()
     if "never run" in lowered:
         return "idle"
-    if "no available time windows" in lowered or not cfg.get("available_windows"):
+    if "no available time windows" in lowered:
         return "invalid_setup"
     if "failed" in lowered or lowered.startswith("error:"):
         return "failed"
@@ -2092,16 +2105,130 @@ async def run_planner_now():
     return {"status": "ok", "result": result}
 
 
+_PLAN_STATUS_DECISIONS = {
+    "scheduled": "session",
+    "complete": "done",
+    "no_window": "no_window",
+    "past_window": "no_window",
+    "short_window": "no_window",
+    "interval": "interval",
+    "growth": "growth",
+    "hedgehog": "hedgehog",
+    "dew": "dew",
+    "heat_stress": "heat_stress",
+    "firmware": "firmware",
+}
+
+
+def _timestamp_age(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+        now = dt.datetime.now(parsed.tzinfo) if parsed.tzinfo else dt.datetime.now()
+        return max(0, int((now - parsed).total_seconds()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalise_plan_log_entry(entry: dict) -> dict:
+    normalised = dict(entry)
+    normalised["decision"] = (
+        entry.get("decision") or _PLAN_STATUS_DECISIONS.get(entry.get("status"), "none")
+    )
+    detail = entry.get("detail")
+    normalised["detail"] = dict(detail) if isinstance(detail, dict) else {}
+    return normalised
+
+
+def _public_planned_session(session: dict) -> dict:
+    start = session["start_dt"]
+    duration_s = int(session["duration_sec"])
+    return {
+        "start_at": start.astimezone().isoformat(),
+        "end_at": (start + dt.timedelta(seconds=duration_s)).astimezone().isoformat(),
+        "window_s": duration_s,
+        "mowing_s": int(session.get("mowing_sec", duration_s)),
+        "reason": session.get("reason"),
+    }
+
+
+def _future_planned_sessions() -> list[dict]:
+    future = []
+    for session in planner._planned_sessions:
+        start = session["start_dt"]
+        now = dt.datetime.now(start.tzinfo) if start.tzinfo else dt.datetime.now()
+        if start > now:
+            future.append(session)
+    return sorted(future, key=lambda session: session["start_dt"])
+
+
+def _planner_days() -> list[dict]:
+    by_date: dict[str, list[dict]] = {}
+    for session in planner._planned_sessions:
+        by_date.setdefault(session["date"], []).append(_public_planned_session(session))
+
+    days = []
+    for raw in planner.last_log:
+        entry = _normalise_plan_log_entry(raw)
+        sessions = [] if entry["decision"] == "done" else by_date.get(entry["date"], [])
+        days.append(
+            {
+                "date": entry["date"],
+                "dow_name": entry.get("dow_name"),
+                "decision": entry["decision"],
+                "sessions": sessions,
+                "detail": entry["detail"],
+                "reason": entry.get("reason"),
+            }
+        )
+    return days
+
+
+def _planner_freshness(cfg: dict, state: str) -> dict:
+    fetched_at = planner.last_run or cfg.get("last_plan_time")
+    if _demo:
+        source = "demo"
+    elif planner.last_run is None or state in {"failed", "invalid_setup", "running"}:
+        source = "cached"
+    else:
+        source = "live"
+    return {
+        "fetched_at": _offset_timestamp(fetched_at),
+        "source": source,
+        "age_s": _timestamp_age(fetched_at),
+    }
+
+
 @app.get("/api/planner/status")
 async def get_planner_status():
-    """Return the planner's runtime status and last planning log."""
-    cfg = planner_load_config()
+    """Return planner state, structured decisions, and the future session summary."""
+    cfg = {**PLANNER_DEFAULT_CONFIG, **planner_load_config()}
+    state = _planner_public_state(cfg)
+    normalised_log = [_normalise_plan_log_entry(entry) for entry in planner.last_log]
+    future = _future_planned_sessions()
+    freshness = _planner_freshness(cfg, state)
+    next_session = _public_planned_session(future[0]) if future else None
     return {
-        "enabled": cfg.get("enabled", False),
+        "enabled": bool(cfg.get("enabled")),
+        "state": state,
         "running": planner.is_running(),
+        "timezone": planner.last_timezone or str(dt.datetime.now().astimezone().tzinfo),
         "last_run": planner.last_run or cfg.get("last_plan_time"),
-        "last_result": planner.last_result or cfg.get("last_plan_result", "Never run"),
-        "last_log": planner.last_log,
+        "last_result": _planner_last_result(cfg),
+        "calculated_at": freshness["fetched_at"],
+        **freshness,
+        "summary": {
+            "session_count": len(future),
+            "window_s": sum(int(session["duration_sec"]) for session in future),
+            "cutting_s": sum(
+                int(session.get("mowing_sec", session["duration_sec"]))
+                for session in future
+            ),
+            "next_start_at": next_session["start_at"] if next_session else None,
+        },
+        "days": _planner_days(),
+        "last_log": normalised_log,
         "replan_interval_hours": cfg.get("replan_interval_hours", 6.0),
         "replan_time": cfg.get("replan_time", ""),
         "next_run": planner.next_run_dt.isoformat() if planner.next_run_dt else None,
@@ -2119,24 +2246,39 @@ async def get_planner_status():
         ),
         "planned_sessions": [
             {
-                "date": s["date"],
-                "dow_name": s["dow_name"],
-                "start_time": s["start_dt"].strftime("%H:%M"),
-                "duration_minutes": s["duration_sec"] // 60,
-                "start_dt": s["start_dt"].isoformat(),
+                "date": session["date"],
+                "dow_name": session["dow_name"],
+                "start_time": session["start_dt"].strftime("%H:%M"),
+                "duration_minutes": session["duration_sec"] // 60,
+                "mowing_minutes": int(
+                    session.get("mowing_sec", session["duration_sec"])
+                ) // 60,
+                "start_dt": session["start_dt"].isoformat(),
             }
-            for s in planner._planned_sessions
+            for session in planner._planned_sessions
         ],
     }
 
 
 @app.get("/api/planner/forecast")
 async def get_planner_forecast():
-    """Return the last fetched weather forecast, sunrise/sunset and lawn growth data."""
+    """Return weather/growth data with freshness independent of mower status."""
+    fetched_at = planner.last_forecast_at
     return {
         "forecast": planner.last_forecast,
         "daily": planner.last_daily,
         "growth": planner.last_growth,
+        "timezone": planner.last_timezone or str(dt.datetime.now().astimezone().tzinfo),
+        "fetched_at": _offset_timestamp(fetched_at),
+        "source": (
+            "demo"
+            if _demo
+            else "cached"
+            if planner.last_forecast_error or not planner.last_forecast
+            else "live"
+        ),
+        "age_s": _timestamp_age(fetched_at),
+        "error": planner.last_forecast_error,
     }
 
 

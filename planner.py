@@ -334,6 +334,11 @@ def daily_to_serialisable(daily: dict[str, dict]) -> dict[str, dict]:
             "sunset":         v["sunset"].isoformat()  if v.get("sunset")  else None,
             "temp_max_c":     v.get("temp_max_c"),
             "wind_max_ms":    v.get("wind_max_ms"),
+            "temp_mean_c":    v.get("temp_mean_c"),
+            "temp_min_c":     v.get("temp_min_c"),
+            "precip_mm":      v.get("precip_mm"),
+            "snow_cm":        v.get("snow_cm"),
+            "et0_mm":         v.get("et0_mm"),
             "dew_h_estimated": v.get("dew_h_estimated"),  # set by run_once; None before first run
         }
         for d, v in daily.items()
@@ -498,6 +503,63 @@ def forecast_to_serialisable(periods: list[dict]) -> list[dict]:
 # (which controls minimum session length, not minimum useful last stint).
 _SNAP_MIN_PARTIAL_SEC = 30 * 60  # 30 minutes
 
+_PLAN_DECISION_BY_STATUS = {
+    "scheduled": "session",
+    "complete": "done",
+    "no_window": "no_window",
+    "past_window": "no_window",
+    "short_window": "no_window",
+    "interval": "interval",
+    "growth": "growth",
+    "hedgehog": "hedgehog",
+    "dew": "dew",
+    "heat_stress": "heat_stress",
+}
+
+
+def _weather_decision_detail(
+    periods: list[dict],
+    date: dt.date,
+    start_h: int,
+    end_h: int,
+    max_rain: float,
+    max_wind: float,
+    min_temp: float,
+) -> tuple[str, dict]:
+    """Describe why no usable weather slot was found in one window."""
+    day_periods = [
+        p for p in periods
+        if p["dt"].date() == date
+        and p["dt"].hour < end_h
+        and p["dt"].hour + 1 > start_h
+    ]
+    cold = [p["temp_c"] for p in day_periods if p["temp_c"] < min_temp]
+    wet = [p["rain_mm"] for p in day_periods if p["rain_mm"] > max_rain]
+    windy = [p["wind_ms"] for p in day_periods if p["wind_ms"] > max_wind]
+    detail: dict = {
+        "min_temp_c": min_temp,
+        "max_rain_mm_h": max_rain,
+        "max_wind_ms": max_wind,
+    }
+    if cold:
+        detail["temp_c"] = min(cold)
+    if wet:
+        detail["rain_mm"] = max(wet)
+    if windy:
+        detail["wind_ms"] = max(windy)
+
+    if wet:
+        detail["cause"] = "rain"
+        return "rain", detail
+    if cold:
+        detail["cause"] = "temperature"
+        return "cold", detail
+    if windy:
+        detail["cause"] = "wind"
+        return "none", detail
+    return "no_window", detail
+
+
 def _find_best_subwindow(
     periods: list[dict],
     date: dt.date,
@@ -645,6 +707,30 @@ def _find_best_subwindow(
 
     session_sec = max(min_dur_sec, min(max_dur_sec, target_dur_sec, best_dur_sec))
     return best_start_sec, session_sec, f"Good — {best_reason}" if best_reason else "Good"
+
+
+def _mowing_seconds_in_window(
+    window_sec: int,
+    mow_sec: float,
+    chg_sec: float,
+) -> int:
+    """Project cutting time contained in a wall-clock mowing window."""
+    if window_sec <= 0 or mow_sec <= 0 or chg_sec <= 0:
+        return max(0, window_sec)
+    cycle_sec = mow_sec + chg_sec
+    complete_cycles = int(window_sec // cycle_sec)
+    remainder = window_sec - complete_cycles * cycle_sec
+    return int(complete_cycles * mow_sec + min(mow_sec, remainder))
+
+
+def _planned_mowing_seconds(window_sec: int, cycle_data: Optional[dict]) -> int:
+    if cycle_data and cycle_data.get("avg_mow_h") and cycle_data.get("avg_chg_h"):
+        return _mowing_seconds_in_window(
+            window_sec,
+            cycle_data["avg_mow_h"] * 3600,
+            cycle_data["avg_chg_h"] * 3600,
+        )
+    return max(0, window_sec)
 
 
 def _effective_window_sec(
@@ -825,11 +911,19 @@ def plan_schedule(
             if offset == 0:
                 backlog_sec = max(0.0, backlog_sec - already_mowed_today_sec)
 
-        def _log(status: str, reason: str, task_info=None):
+        def _log(
+            status: str,
+            reason: str,
+            task_info=None,
+            decision: Optional[str] = None,
+            detail: Optional[dict] = None,
+        ):
             log.append({
                 "date": date.isoformat(),
                 "dow_name": DAY_NAMES[dow],
                 "status": status,
+                "decision": decision or _PLAN_DECISION_BY_STATUS.get(status, "none"),
+                "detail": detail or {},
                 "reason": reason,
                 "task": task_info,
             })
@@ -837,7 +931,11 @@ def plan_schedule(
         # 1. Available window?
         day_windows = [w for w in windows if int(w["day"]) == dow]
         if not day_windows:
-            _log("no_window", "No time window configured")
+            _log(
+                "no_window",
+                "No time window configured",
+                detail={"available_windows": 0},
+            )
             continue
 
         # 1b. Heat stress: determine effective mowing interval for this day
@@ -862,6 +960,11 @@ def plan_schedule(
                     "growth",
                     f"Growth {day_growth or 0.0:.2f}: backlog {backlog_sec / 3600:.1f} h "
                     f"< {trigger_sec / 3600:.1f} h needed",
+                    detail={
+                        "growth_index": day_growth or 0.0,
+                        "backlog_s": int(backlog_sec),
+                        "trigger_s": int(trigger_sec),
+                    },
                 )
                 continue
         elif last_mow_date is not None and (date - last_mow_date).days < effective_interval:
@@ -870,6 +973,11 @@ def plan_schedule(
                 f"Interval: {effective_interval}d min"
                 + (" ☀️ heat stress" if is_heat_stress_day else "")
                 + f", last was {last_mow_date.strftime('%a %d %b')}",
+                detail={
+                    "min_interval_days": effective_interval,
+                    "last_mow_date": last_mow_date.isoformat(),
+                    "heat_stress": is_heat_stress_day,
+                },
             )
             continue
 
@@ -881,7 +989,9 @@ def plan_schedule(
         # target so a mid-day replan only schedules the remaining time rather
         # than the full target again.  Snap / cycle-aware window are
         # recalculated from the reduced mowing target.
+        mowing_target_sec = target_mow_sec
         if growth:
+            mowing_target_sec = int(backlog_sec)
             remaining_sec = int(
                 _effective_window_sec(backlog_sec, mow_s, chg_s)
                 if cycle_data and cycle_data.get("avg_mow_h") and cycle_data.get("avg_chg_h")
@@ -889,11 +999,16 @@ def plan_schedule(
             )
         elif offset == 0 and already_mowed_today_sec > 0:
             rem_mow = max(0, target_mow_sec - already_mowed_today_sec)
+            mowing_target_sec = rem_mow
             if rem_mow < min_dur_sec:
                 _log(
                     "complete",
                     f"Daily target met: {already_mowed_today_sec // 60}min of "
                     f"{target_mow_sec // 60}min target already mowed today",
+                    detail={
+                        "mowed_s": already_mowed_today_sec,
+                        "target_s": target_mow_sec,
+                    },
                 )
                 last_mow_date = date  # count today as mow day for interval
                 continue
@@ -906,6 +1021,8 @@ def plan_schedule(
             remaining_sec = target_dur_sec
         day_target_sec = remaining_sec
         fail_status = "weather"
+        fail_decision = "none"
+        fail_detail: dict = {}
         fail_reason = "No suitable weather window found"
 
         for win in day_windows:
@@ -920,6 +1037,12 @@ def plan_schedule(
             window_end_dt = dt.datetime.combine(date, dt.time(w_end_h % 24, 0))
             if window_end_dt <= now:
                 fail_status = "past_window"
+                fail_decision = "no_window"
+                fail_detail = {
+                    "window_start": f"{w_start_h:02d}:00",
+                    "window_end": f"{w_end_h:02d}:00",
+                    "ended_at": window_end_dt.isoformat(),
+                }
                 fail_reason = (
                     f"Window {w_start_h:02d}:00–{w_end_h:02d}:00 already ended"
                     if len(day_windows) > 1
@@ -930,6 +1053,11 @@ def plan_schedule(
             # Skip windows too short for a minimum session
             if w_dur_sec < min_dur_sec:
                 fail_status = "short_window"
+                fail_decision = "no_window"
+                fail_detail = {
+                    "window_s": w_dur_sec,
+                    "min_session_s": min_dur_sec,
+                }
                 fail_reason = (
                     f"Window {w_end_h - w_start_h}h too short for min "
                     f"{config.get('min_duration_minutes')}min"
@@ -948,6 +1076,13 @@ def plan_schedule(
                     eff_end_sec   = min(w_end_h * 3600, ss_sec)
                     if eff_end_sec - eff_start_sec < min_dur_sec:
                         fail_status = "hedgehog"
+                        fail_decision = "hedgehog"
+                        fail_detail = {
+                            "sunrise": sr.isoformat(),
+                            "sunset": ss.isoformat(),
+                            "available_s": max(0, eff_end_sec - eff_start_sec),
+                            "min_session_s": min_dur_sec,
+                        }
                         fail_reason = (
                             f"Hedgehog protection: window outside daylight "
                             f"({sr.strftime('%H:%M')}↑ – {ss.strftime('%H:%M')}↓)"
@@ -984,6 +1119,15 @@ def plan_schedule(
                         )
                         if dew_clear_sec >= w_end_h * 3600:
                             fail_status = "dew"
+                            fail_decision = "dew"
+                            fail_detail = {
+                                "sunrise": sr_dt.isoformat(),
+                                "dew_clear_at": (
+                                    dt.datetime.combine(date, dt.time())
+                                    + dt.timedelta(seconds=dew_clear_sec)
+                                ).isoformat(),
+                                "window_end": f"{w_end_h:02d}:00",
+                            }
                             fail_reason = (
                                 f"Dew avoidance: dew clears at "
                                 f"{dew_clear_sec // 3600:02d}:{(dew_clear_sec % 3600) // 60:02d}"
@@ -1008,6 +1152,13 @@ def plan_schedule(
                     else:
                         # Entirely within hot zone → skip this window
                         fail_status = "heat_stress"
+                        fail_decision = "heat_stress"
+                        fail_detail = {
+                            "temp_max_c": daily.get(date.isoformat(), {}).get("temp_max_c"),
+                            "threshold_c": heat_stress_temp,
+                            "no_mow_start": f"{hs_s:02d}:00",
+                            "no_mow_end": f"{hs_e:02d}:00",
+                        }
                         fail_reason = (
                             f"Heat stress: window within no-mow zone "
                             f"{hs_s:02d}:00–{hs_e:02d}:00"
@@ -1016,6 +1167,14 @@ def plan_schedule(
                     # Re-check viability after clipping
                     if (w_end_h - w_start_h) * 3600 < min_dur_sec:
                         fail_status = "heat_stress"
+                        fail_decision = "heat_stress"
+                        fail_detail = {
+                            "temp_max_c": daily.get(date.isoformat(), {}).get("temp_max_c"),
+                            "threshold_c": heat_stress_temp,
+                            "window_start": f"{w_start_h:02d}:00",
+                            "window_end": f"{w_end_h:02d}:00",
+                            "min_session_s": min_dur_sec,
+                        }
                         fail_reason = (
                             f"Heat stress: clipped window {w_start_h:02d}:00–{w_end_h:02d}:00 "
                             f"too short (min {min_dur_sec // 60} min)"
@@ -1039,6 +1198,15 @@ def plan_schedule(
                 )
                 if start_s is None:
                     fail_status = "weather"
+                    fail_decision, fail_detail = _weather_decision_detail(
+                        forecast_periods,
+                        date,
+                        w_start_h,
+                        w_end_h,
+                        max_rain,
+                        max_wind,
+                        min_temp,
+                    )
                     fail_reason = reason
                     break
                 # Hedgehog: clip session to end at or before the exact sunset second
@@ -1050,6 +1218,12 @@ def plan_schedule(
                         sess_s = min(sess_s, max(0, sunset_sec - start_s))
                         if sess_s < min_dur_sec:
                             fail_status = "hedgehog"
+                            fail_decision = "hedgehog"
+                            fail_detail = {
+                                "sunset": ss_dt.isoformat(),
+                                "available_s": max(0, sess_s),
+                                "min_session_s": min_dur_sec,
+                            }
                             fail_reason = (
                                 f"Hedgehog protection: remaining daylight too short "
                                 f"({ss_dt.strftime('%H:%M')}\u2193)"
@@ -1080,6 +1254,12 @@ def plan_schedule(
                         sess_s = snapped
                     if sess_s < min_dur_sec:
                         fail_status = "weather"
+                        fail_decision = "no_window"
+                        fail_detail = {
+                            "session_s": sess_s,
+                            "min_session_s": min_dur_sec,
+                            "cause": "cycle_boundary",
+                        }
                         fail_reason = (
                             "Session too short after cycle-boundary snap "
                             f"({sess_s // 60} min < min {min_dur_sec // 60} min)"
@@ -1090,15 +1270,22 @@ def plan_schedule(
                 search_start_sec = start_s + sess_s  # next search starts after this session
 
         if not day_sessions:
-            _log(fail_status, fail_reason)
+            _log(
+                fail_status,
+                fail_reason,
+                decision=fail_decision,
+                detail=fail_detail,
+            )
             continue
 
         # ✓ Record as absolute-datetime sessions
         for (start_s, sess_s, sess_reason) in day_sessions:
             start_dt = dt.datetime.combine(date, dt.time(0, 0)) + dt.timedelta(seconds=start_s)
+            mowing_sec = _planned_mowing_seconds(sess_s, cycle_data)
             sessions.append({
                 "start_dt": start_dt,
                 "duration_sec": sess_s,
+                "mowing_sec": int(mowing_sec),
                 "date": date.isoformat(),
                 "dow_name": DAY_NAMES[dow],
                 "reason": sess_reason,
@@ -1127,9 +1314,20 @@ def plan_schedule(
                 {
                     "start_time": f"{s // 3600:02d}:{(s % 3600) // 60:02d}",
                     "duration_minutes": d // 60,
+                    "mowing_minutes": _planned_mowing_seconds(d, cycle_data) // 60,
                 }
                 for (s, d, _) in day_sessions
             ],
+            detail={
+                "session_count": len(day_sessions),
+                "target_s": int(mowing_target_sec),
+                "target_window_s": int(day_target_sec),
+                "scheduled_window_s": sum(d for _, d, _ in day_sessions),
+                "scheduled_mowing_s": sum(
+                    _planned_mowing_seconds(d, cycle_data) for _, d, _ in day_sessions
+                ),
+                "growth_index": day_growth,
+            },
         )
 
     return sessions, log
@@ -1241,6 +1439,9 @@ class PlannerAgent:
         self.next_run_dt: Optional[dt.datetime] = None
         self.last_forecast: list[dict] = []
         self.last_daily: dict = {}
+        self.last_forecast_at: Optional[str] = None
+        self.last_forecast_error: Optional[str] = None
+        self.last_timezone: Optional[str] = None
         # Lawn growth model output for the UI (see compute_growth_plan).
         self.last_growth: dict = {}
         # Planned sessions (absolute datetimes) computed by the last run_once().
@@ -1426,8 +1627,12 @@ class PlannerAgent:
                 float(config["location_lon"]),
             )
         except Exception as e:
+            self.last_forecast_error = str(e)
             return self._set_result(f"Weather fetch failed: {e}")
 
+        self.last_forecast_at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        self.last_forecast_error = None
+        self.last_timezone = data.get("timezone") or str(dt.datetime.now().astimezone().tzinfo)
         periods = parse_forecast(data)
         all_daily = parse_daily(data)
 

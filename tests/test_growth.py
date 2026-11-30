@@ -195,7 +195,12 @@ class TestAdaptiveSchedule:
         )
         mowed = [e["date"] for e in log if e["status"] == "scheduled"]
         assert 2 <= len(mowed) <= 4
-        assert any(e["status"] == "growth" for e in log)
+        assert any(e["decision"] == "session" for e in log)
+        growth_days = [e for e in log if e["status"] == "growth"]
+        assert growth_days
+        assert all(e["decision"] == "growth" for e in growth_days)
+        assert all("backlog_s" in e["detail"] for e in growth_days)
+        assert all("trigger_s" in e["detail"] for e in growth_days)
 
     def test_dormant_lawn_is_not_mowed(self):
         sessions, log = plan_schedule(
@@ -203,6 +208,8 @@ class TestAdaptiveSchedule:
         )
         assert sessions == []
         assert all(e["status"] == "growth" for e in log)
+        assert all(e["decision"] == "growth" for e in log)
+        assert all(e["detail"]["growth_index"] == pytest.approx(0.05) for e in log)
 
     def test_large_backlog_is_mowed_and_never_over_scheduled(self):
         sessions, _ = plan_schedule(

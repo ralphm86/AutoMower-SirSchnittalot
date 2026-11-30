@@ -136,6 +136,63 @@ class TestPlanSchedule:
         today = dt.date.today().isoformat()
         entry = next(e for e in log if e["date"] == today)
         assert entry["status"] == "complete"
+        assert entry["decision"] == "done"
+        assert entry["detail"]["mowed_s"] == 3600
+        assert entry["detail"]["target_s"] == 3600
+
+    def test_structured_decisions_keep_measured_weather_values(self):
+        cold = _good_forecast()
+        for period in cold:
+            period["temp_c"] = -2.0
+        _, cold_log = plan_schedule(_cfg(), cold)
+        cold_entry = next(entry for entry in cold_log if entry["status"] == "weather")
+        assert cold_entry["decision"] == "cold"
+        assert cold_entry["detail"]["temp_c"] == -2.0
+        assert cold_entry["detail"]["min_temp_c"] == 5.0
+
+        rainy = _good_forecast()
+        for period in rainy:
+            period["rain_mm"] = 5.0
+        _, rain_log = plan_schedule(_cfg(), rainy)
+        rain_entry = next(entry for entry in rain_log if entry["status"] == "weather")
+        assert rain_entry["decision"] == "rain"
+        assert rain_entry["detail"]["rain_mm"] == 5.0
+        assert rain_entry["detail"]["max_rain_mm_h"] == 0.5
+
+    def test_structured_decisions_cover_windows_and_intervals(self):
+        _, no_window_log = plan_schedule(
+            _cfg(available_windows=[]), _good_forecast()
+        )
+        assert all(entry["decision"] == "no_window" for entry in no_window_log)
+        assert all(entry["detail"]["available_windows"] == 0 for entry in no_window_log)
+
+        _, interval_log = plan_schedule(
+            _cfg(mowing_interval_days=2),
+            _good_forecast(),
+            seeded_last_mow_date=dt.date.today(),
+        )
+        tomorrow = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        interval = next(entry for entry in interval_log if entry["date"] == tomorrow)
+        assert interval["decision"] == "interval"
+        assert interval["detail"]["min_interval_days"] == 2
+        assert interval["detail"]["last_mow_date"] == dt.date.today().isoformat()
+
+    def test_scheduled_decisions_expose_sessions_and_target_detail(self):
+        _, log = plan_schedule(_cfg(), _good_forecast())
+        scheduled = [entry for entry in log if entry["status"] == "scheduled"]
+        assert scheduled
+        assert all(entry["decision"] == "session" for entry in scheduled)
+        assert all(entry["detail"]["session_count"] == len(entry["task"]) for entry in scheduled)
+        assert all(entry["detail"]["target_s"] > 0 for entry in scheduled)
+
+    def test_structured_plan_log_survives_persistence(self, tmp_path, monkeypatch):
+        _, log = plan_schedule(_cfg(available_windows=[]), _good_forecast())
+        monkeypatch.setattr(planner, "PLAN_LOG_PATH", tmp_path / "plan_log.json")
+        planner.save_plan_log(log)
+        loaded = planner.load_plan_log()
+        assert loaded == log
+        assert all(entry["decision"] == "no_window" for entry in loaded)
+        assert all(entry["detail"]["available_windows"] == 0 for entry in loaded)
 
 
 # ─── Cycle-aware sizing ───────────────────────────────────────────────────────
@@ -162,6 +219,17 @@ class TestCycleMath:
             int(1.6667 * 3600), 3600, 1800, 30 * 60
         )
         assert snapped == pytest.approx(1.5 * 3600, abs=60)
+
+    def test_cycle_plan_separates_window_and_cutting_seconds(self):
+        sessions, log = plan_schedule(
+            _cfg(max_duration_minutes=180),
+            _good_forecast(),
+            cycle_data={"avg_mow_h": 1.0, "avg_chg_h": 0.5},
+        )
+        assert sessions
+        assert any(s["duration_sec"] > s["mowing_sec"] for s in sessions)
+        for entry in (entry for entry in log if entry["decision"] == "session"):
+            assert entry["detail"]["scheduled_window_s"] >= entry["detail"]["scheduled_mowing_s"]
 
 
 # ─── parse_forecast ───────────────────────────────────────────────────────────
@@ -191,6 +259,53 @@ class TestParseForecast:
         assert len(periods) == 1
         assert periods[0]["temp_c"] == 20.0  # default
         assert periods[0]["rain_mm"] == 0.0
+
+
+# ─── Planner runtime freshness ────────────────────────────────────────────────
+class TestPlannerRuntimeFreshness:
+    async def test_successful_run_records_forecast_time_and_timezone(
+        self, monkeypatch
+    ):
+        cfg = {
+            **planner.DEFAULT_CONFIG,
+            "available_windows": _all_day_windows(),
+        }
+        monkeypatch.setattr(planner, "load_config", lambda: dict(cfg))
+        monkeypatch.setattr(planner, "save_config", lambda *_a, **_k: None)
+        monkeypatch.setattr(planner, "save_plan_log", lambda *_a, **_k: None)
+        monkeypatch.setattr(planner, "save_planned_sessions", lambda *_a, **_k: None)
+
+        async def fetch(*_args, **_kwargs):
+            return {"timezone": "Europe/Berlin", "hourly": {}, "daily": {}}
+
+        monkeypatch.setattr(planner, "fetch_forecast", fetch)
+        agent = planner.PlannerAgent()
+        await agent.run_once()
+
+        assert agent.last_forecast_at is not None
+        assert agent.last_forecast_error is None
+        assert agent.last_timezone == "Europe/Berlin"
+
+    async def test_failed_refresh_keeps_previous_forecast(self, monkeypatch):
+        cfg = {
+            **planner.DEFAULT_CONFIG,
+            "available_windows": _all_day_windows(),
+        }
+        monkeypatch.setattr(planner, "load_config", lambda: dict(cfg))
+
+        async def fail(*_args, **_kwargs):
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(planner, "fetch_forecast", fail)
+        agent = planner.PlannerAgent()
+        agent.last_forecast = [{"dt": "2026-11-30T10:00:00+01:00"}]
+        agent.last_forecast_at = "2026-11-30T09:00:00+01:00"
+        result = await agent.run_once()
+
+        assert "offline" in result
+        assert agent.last_forecast_error == "offline"
+        assert agent.last_forecast_at == "2026-11-30T09:00:00+01:00"
+        assert len(agent.last_forecast) == 1
 
 
 # ─── Winter mode ──────────────────────────────────────────────────────────────

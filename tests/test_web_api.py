@@ -562,6 +562,177 @@ class TestRuntimeEstimate:
         assert r.json()["sample_count"] == 0
 
 
+# ─── Planner status and forecast contracts ────────────────────────────────────
+class TestPlannerContracts:
+    def test_status_exposes_structured_days_and_future_summary(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        now = dt.datetime.now().astimezone()
+        start = now + dt.timedelta(days=1, hours=2)
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {
+                "enabled": True,
+                "available_windows": [{"day": start.weekday(), "start_hour": 9, "end_hour": 16}],
+                "adaptive_enabled": True,
+                "last_plan_time": None,
+                "last_plan_result": "Never run",
+            },
+        )
+        web.planner.last_run = now.isoformat(timespec="seconds")
+        web.planner.last_result = "Planned 1 session(s) for next 7 days"
+        web.planner.last_timezone = "Europe/Berlin"
+        web.planner.last_log = [
+            {
+                "date": start.date().isoformat(),
+                "dow_name": start.strftime("%A"),
+                "status": "scheduled",
+                "decision": "session",
+                "detail": {
+                    "session_count": 1,
+                    "target_s": 5400,
+                    "scheduled_window_s": 8100,
+                    "scheduled_mowing_s": 5400,
+                },
+                "reason": "Good — clear sky",
+                "task": [{"start_time": start.strftime("%H:%M"), "duration_minutes": 135, "mowing_minutes": 90}],
+            },
+            {
+                "date": now.date().isoformat(),
+                "dow_name": now.strftime("%A"),
+                "status": "complete",
+                "decision": "done",
+                "detail": {"mowed_s": 5400, "target_s": 5400},
+                "reason": "Daily target met",
+                "task": None,
+            },
+        ]
+        web.planner._planned_sessions = [
+            {
+                "date": start.date().isoformat(),
+                "dow_name": start.strftime("%A"),
+                "start_dt": start,
+                "duration_sec": 8100,
+                "mowing_sec": 5400,
+                "reason": "Good — clear sky",
+            }
+        ]
+
+        body = client.get("/api/planner/status").json()
+        assert body["state"] == "ok"
+        assert body["timezone"] == "Europe/Berlin"
+        assert body["source"] == "live"
+        assert body["age_s"] >= 0
+        assert body["fetched_at"] == now.isoformat(timespec="seconds")
+        assert body["summary"]["session_count"] == 1
+        assert body["summary"]["window_s"] == 8100
+        assert body["summary"]["cutting_s"] == 5400
+        assert body["summary"]["next_start_at"] == start.isoformat()
+
+        day = next(day for day in body["days"] if day["decision"] == "session")
+        assert day["date"] == start.date().isoformat()
+        assert day["detail"]["scheduled_mowing_s"] == 5400
+        assert day["sessions"] == [
+            {
+                "start_at": start.isoformat(),
+                "end_at": (start + dt.timedelta(seconds=8100)).isoformat(),
+                "window_s": 8100,
+                "mowing_s": 5400,
+                "reason": "Good — clear sky",
+            }
+        ]
+        assert body["days"][1]["decision"] == "done"
+        assert body["days"][1]["sessions"] == []
+
+    def test_status_upgrades_legacy_log_fields_and_marks_persisted_plan_cached(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        fetched_at = dt.datetime.now().astimezone() - dt.timedelta(hours=7)
+        date = dt.date.today().isoformat()
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {
+                "enabled": True,
+                "available_windows": [{}],
+                "last_plan_time": fetched_at.isoformat(),
+                "last_plan_result": "Planned 1 session(s) for next 7 days",
+            },
+        )
+        web.planner.last_run = None
+        web.planner.last_result = "Never run"
+        web.planner.last_log = [
+            {
+                "date": date,
+                "dow_name": dt.date.today().strftime("%A"),
+                "status": "scheduled",
+                "reason": "Legacy success",
+                "task": [{"start_time": "10:00", "duration_minutes": 60}],
+            }
+        ]
+
+        body = client.get("/api/planner/status").json()
+        assert body["state"] == "ok"
+        assert body["last_result"] == "Planned 1 session(s) for next 7 days"
+        assert body["source"] == "cached"
+        assert body["age_s"] >= 7 * 3600 - 5
+        assert body["days"][0]["decision"] == "session"
+        assert body["days"][0]["detail"] == {}
+        assert body["last_log"][0]["status"] == "scheduled"
+        assert "decision" in body["last_log"][0]
+
+    def test_invalid_setup_has_distinct_state(self, web, client, monkeypatch):
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {
+                "enabled": True,
+                "available_windows": [],
+                "last_plan_time": None,
+                "last_plan_result": "Never run",
+            },
+        )
+        body = client.get("/api/planner/status").json()
+        assert body["state"] == "invalid_setup"
+
+    def test_forecast_freshness_survives_a_failed_refresh(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        fetched_at = dt.datetime.now().astimezone() - dt.timedelta(minutes=20)
+        web.planner.last_forecast = [{"dt": fetched_at.isoformat(), "temp_c": 12.0}]
+        web.planner.last_daily = {dt.date.today().isoformat(): {"temp_max_c": 15.0}}
+        web.planner.last_growth = {"backlog_h": 1.5, "trigger_h": 2.3}
+        web.planner.last_forecast_at = fetched_at.isoformat(timespec="seconds")
+        web.planner.last_forecast_error = "offline"
+        web.planner.last_timezone = "Europe/Berlin"
+
+        body = client.get("/api/planner/forecast").json()
+        assert body["source"] == "cached"
+        assert body["fetched_at"] == fetched_at.isoformat(timespec="seconds")
+        assert body["age_s"] >= 1200 - 5
+        assert body["timezone"] == "Europe/Berlin"
+        assert body["error"] == "offline"
+        assert body["forecast"]
+
+    def test_demo_forecast_source_is_backend_owned(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        monkeypatch.setattr(web, "_demo", True)
+        fetched_at = dt.datetime.now().astimezone()
+        web.planner.last_forecast = [{"dt": fetched_at.isoformat()}]
+        web.planner.last_forecast_at = fetched_at.isoformat(timespec="seconds")
+        assert client.get("/api/planner/forecast").json()["source"] == "demo"
+
+
 # ─── GPS location and lawn coverage ───────────────────────────────────────────
 class TestGpsCoverage:
     @staticmethod
