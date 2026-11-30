@@ -20,10 +20,10 @@ import datetime as dt
 from contextlib import asynccontextmanager
 from pathlib import Path
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 import uvicorn
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -178,6 +178,7 @@ _connection_lock = asyncio.Lock()   # serialises connect / disconnect operations
 _server_start_time: Optional[dt.datetime] = None
 _status_snapshot: Optional[dict] = None
 _status_snapshot_at: Optional[dt.datetime] = None
+_COMMAND_OBSERVATION_TIMEOUT_S = 120
 
 # ─── Auto-reconnect ───────────────────────────────────────────────────────────
 _RECONNECT_CONFIG_PATH = Path("reconnect_config.json")
@@ -667,6 +668,11 @@ async def lifespan(app: FastAPI):
         store.init_db()
     store.close_stale_sessions()
     store.prune()
+    expired_commands = await asyncio.to_thread(
+        store.expire_pending_commands, _COMMAND_OBSERVATION_TIMEOUT_S
+    )
+    if expired_commands:
+        logger.warning("Timed out %d stale command record(s) at startup", expired_commands)
     _last_web_activity = time.time()  # treat server start as recent activity
     # Startup connect event: signals the planner when the first reconnect
     # attempt is done so it doesn't try to push before the mower is reachable.
@@ -1617,8 +1623,7 @@ async def clear_runtime_samples():
 
 
 # ─── Commands ─────────────────────────────────────────────────────────────────
-@app.post("/api/command/mow")
-async def command_mow(req: MowRequest):
+async def _execute_mow(req: MowRequest):
     """Force the mower to mow for the given duration (hours).
 
     Smart mode: clears _user_inhibited and replaces any active executor session
@@ -1634,6 +1639,7 @@ async def command_mow(req: MowRequest):
     _smart = bool(_cfg.get("enabled"))
     logger.info("CMD mow: duration=%.1f h  mode=%s  mower=%s",
                 req.duration_hours, "smart" if _smart else "classic", _mower.address)
+    await _mower.mower_override(req.duration_hours)
     if _smart:
         planner.clear_user_inhibit()
         # Replace any existing active session with a synthetic one so the executor
@@ -1646,8 +1652,6 @@ async def command_mow(req: MowRequest):
             "duration_sec": int(req.duration_hours * 3600),
         }
         logger.info("CMD mow: cleared inhibit, set synthetic active session for %.1f h", req.duration_hours)
-    await _mower.mower_override(req.duration_hours)
-    _log_event("command", f"mow {req.duration_hours:.4g} h")
     msg = (
         f"Mowing for {req.duration_hours:.4g} h — executor will park when done and then resume planned sessions."
         if _smart else
@@ -1658,8 +1662,7 @@ async def command_mow(req: MowRequest):
             "duration_hours": req.duration_hours, "message": msg}
 
 
-@app.post("/api/command/pause")
-async def command_pause():
+async def _execute_pause():
     """Pause the mower.
 
     Smart mode: also sets _user_inhibited so the executor does not restart the
@@ -1670,11 +1673,10 @@ async def command_pause():
     _cfg = planner_load_config()
     _smart = bool(_cfg.get("enabled"))
     logger.info("CMD pause  mode=%s  mower=%s", "smart" if _smart else "classic", _mower.address)
+    await _mower.mower_pause()
     if _smart:
         planner.set_user_inhibit("paused_by_user")
         logger.info("CMD pause: set user inhibit — executor will skip sessions until resumed")
-    await _mower.mower_pause()
-    _log_event("command", "pause")
     msg = (
         "Paused — executor inhibited. Use Resume to let the planner take over again."
         if _smart else
@@ -1683,8 +1685,7 @@ async def command_pause():
     return {"status": "ok", "action": "pause", "control_mode": "smart" if _smart else "classic", "message": msg}
 
 
-@app.post("/api/command/resume")
-async def command_resume():
+async def _execute_resume():
     """Resume the mower.
 
     Classic mode: ClearOverride + AUTO + StartTrigger — follows firmware schedule.
@@ -1703,18 +1704,14 @@ async def command_resume():
     _smart = bool(_cfg.get("enabled"))
     logger.info("CMD resume  mode=%s  mower=%s", "smart" if _smart else "classic", _mower.address)
 
-    if _smart:
-        planner.clear_user_inhibit()
-        logger.info("CMD resume: cleared user inhibit")
-
+    clear_manual_session = False
     if _smart and planner._active_session:
         sess = planner._active_session
         # If this is a manual mow session (set by command_mow), Resume means
-        # "hand control back to the planner" — clear it and fall through to
-        # mower_resume() so the executor picks up the next planned session.
+        # "hand control back to the planner" — clear it only after the mower
+        # accepts the resume command.
         if sess.get("dow_name") == "Manual":
-            planner._active_session = None
-            logger.info("CMD resume: cleared manual mow session, handing back to planner")
+            clear_manual_session = True
         else:
             end_dt = sess["start_dt"] + dt.timedelta(seconds=sess["duration_sec"])
             remaining_sec = int((end_dt - dt.datetime.now()).total_seconds())
@@ -1724,7 +1721,7 @@ async def command_resume():
                     remaining_sec, end_dt.strftime("%H:%M"),
                 )
                 await _mower.mower_override_seconds(remaining_sec)
-                _log_event("command", f"resume session ({remaining_sec // 60} min left)")
+                planner.clear_user_inhibit()
                 msg = (
                     f"Resumed active session — mowing until {end_dt.strftime('%H:%M')} "
                     f"({remaining_sec // 60} min remaining)."
@@ -1734,7 +1731,11 @@ async def command_resume():
             # Session window just expired — fall through to normal resume
 
     await _mower.mower_resume()
-    _log_event("command", "resume")
+    if _smart:
+        planner.clear_user_inhibit()
+        if clear_manual_session:
+            planner._active_session = None
+        logger.info("CMD resume: cleared user inhibit")
     msg = (
         "Resumed — mower will follow the planner's next scheduled session."
         if _smart else
@@ -1743,8 +1744,7 @@ async def command_resume():
     return {"status": "ok", "action": "resume", "control_mode": "smart" if _smart else "classic", "message": msg}
 
 
-@app.post("/api/command/park")
-async def command_park():
+async def _execute_park():
     """Skip the current session and send the mower home.
 
     Classic mode: SetOverrideParkUntilNextStart — parks until the firmware's
@@ -1761,9 +1761,8 @@ async def command_park():
     if _smart:
         if planner._active_session:
             _cancelled = planner._active_session
-            planner._active_session = None  # executor won't act on this session any more
             await _mower.mower_park_home()
-            _log_event("command", "park (session cancelled)")
+            planner._active_session = None  # executor won't act on this session any more
             _next = planner.get_next_planned_session()
             _when = (
                 _next["start_dt"].strftime("%a %-d %b at %H:%M")
@@ -1783,13 +1782,11 @@ async def command_park():
                     "message": "No active session — mower is already between sessions."}
     else:
         await _mower.mower_park()
-        _log_event("command", "park until next start")
         return {"status": "ok", "action": "park_until_next_start", "control_mode": "classic",
                 "message": "Parked — will resume at next firmware scheduled start."}
 
 
-@app.post("/api/command/park_home")
-async def command_park_home():
+async def _execute_park_home():
     """
     Park the mower until further notice (HOME mode).
 
@@ -1801,12 +1798,11 @@ async def command_park_home():
     _cfg = planner_load_config()
     _smart = bool(_cfg.get("enabled"))
     logger.info("CMD park_home  mode=%s  mower=%s", "smart" if _smart else "classic", _mower.address)
+    await _mower.mower_park_home()
     if _smart:
         planner.set_user_inhibit("parked_until_resumed")
         planner._active_session = None  # cancel any in-progress session tracking
         logger.info("CMD park_home: set user inhibit + cleared active session")
-    await _mower.mower_park_home()
-    _log_event("command", "park until further notice")
     msg = (
         "Parked until further notice — executor inhibited. Use Resume to let the planner take over again."
         if _smart else
@@ -1816,8 +1812,7 @@ async def command_park_home():
             "control_mode": "smart" if _smart else "classic", "message": msg}
 
 
-@app.post("/api/command/park_duration")
-async def command_park_duration(req: ParkDurationRequest):
+async def _execute_park_duration(req: ParkDurationRequest):
     """Park the mower for the specified duration (hours), then resume normal schedule.
 
     Smart mode: sets _user_inhibited to block the executor during the park window,
@@ -1831,6 +1826,7 @@ async def command_park_duration(req: ParkDurationRequest):
     _smart = bool(_cfg.get("enabled"))
     logger.info("CMD park_duration  mode=%s  h=%.2f  mower=%s",
                 "smart" if _smart else "classic", req.duration_hours, _mower.address)
+    await _mower.mower_park_duration(req.duration_hours)
     if _smart:
         duration_sec = req.duration_hours * 3600
         inhibit_until = dt.datetime.now() + dt.timedelta(seconds=duration_sec)
@@ -1848,9 +1844,6 @@ async def command_park_duration(req: ParkDurationRequest):
 
         asyncio.create_task(_auto_clear_inhibit())
         logger.info("CMD park_duration: set user inhibit, will auto-clear in %.0f s", duration_sec)
-
-    await _mower.mower_park_duration(req.duration_hours)
-    _log_event("command", f"park {req.duration_hours:.4g} h")
     msg = (
         f"Parked for {req.duration_hours:.4g} h — executor inhibited. "
         f"Planner will resume automatically after the park window expires."
@@ -1860,6 +1853,280 @@ async def command_park_duration(req: ParkDurationRequest):
     return {"status": "ok", "action": "park_duration",
             "control_mode": "smart" if _smart else "classic",
             "duration_hours": req.duration_hours, "message": msg}
+
+
+_COMMAND_EXPECTATIONS = {
+    "mow": {"activity": "mowing"},
+    "pause": {"activity": "paused"},
+    "resume": {"mode": "AUTO"},
+    "park": {"activity": "parked"},
+    "park_home": {"activity": "parked"},
+    "park_duration": {"activity": "parked"},
+}
+
+
+def _command_public(record: dict) -> dict:
+    response = {
+        "command_id": record["command_id"],
+        "command": record["command"],
+        "state": record["state"],
+        "sent_at": _epoch_iso(record["sent_at"]),
+        "accepted_at": _epoch_iso(record.get("accepted_at")),
+        "observed_at": _epoch_iso(record.get("observed_at")),
+        "expected": record.get("expected"),
+        "error": record.get("error"),
+    }
+    result = record.get("result") or {}
+    if isinstance(result, dict):
+        if "action" in result:
+            response["action"] = result["action"]
+        if "control_mode" in result:
+            response["control_mode"] = result["control_mode"]
+        if "message" in result:
+            response["message"] = result["message"]
+    return response
+
+
+def _epoch_iso(timestamp: Optional[int]) -> Optional[str]:
+    if timestamp is None:
+        return None
+    return dt.datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
+
+
+def _command_event_detail(command: str, payload: dict) -> str:
+    if command in {"mow", "park_duration"}:
+        return f"{command} duration_hours={payload.get('duration_hours')}"
+    return command
+
+
+async def _command_event(command_id: str, command: str, state: str, result=None) -> None:
+    detail = (
+        result.get("message")
+        if isinstance(result, dict) and result.get("message")
+        else _command_event_detail(command, result if isinstance(result, dict) else {})
+    )
+    try:
+        await asyncio.to_thread(
+            store.record_event,
+            command,
+            detail,
+            None,
+            None,
+            "command",
+            state,
+            command_id,
+        )
+    except Exception as exc:
+        logger.debug("Command event persistence failed (ignored): %s", exc)
+
+
+async def _execute_lifecycle_command(command: str, payload: dict) -> dict:
+    if command == "mow":
+        return await _execute_mow(MowRequest(**payload))
+    if command == "pause":
+        return await _execute_pause()
+    if command == "resume":
+        return await _execute_resume()
+    if command == "park":
+        return await _execute_park()
+    if command == "park_home":
+        return await _execute_park_home()
+    if command == "park_duration":
+        return await _execute_park_duration(ParkDurationRequest(**payload))
+    raise HTTPException(400, f"Unsupported command: {command}")
+
+
+async def _run_lifecycle_command(command_id: str, command: str, payload: dict) -> None:
+    try:
+        result = await _execute_lifecycle_command(command, payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        detail = str(getattr(exc, "detail", exc))
+        current = await asyncio.to_thread(
+            store.transition_command,
+            command_id,
+            "failed",
+            None,
+            detail,
+            None,
+        )
+        if current and current["state"] == "failed":
+            await _command_event(command_id, command, "failed", {"message": detail})
+        return
+
+    accepted = await asyncio.to_thread(
+        store.transition_command,
+        command_id,
+        "accepted",
+        None,
+        None,
+        result,
+    )
+    if accepted and accepted["state"] == "accepted":
+        await _command_event(command_id, command, "accepted", result)
+        if result.get("action") == "no_active_session":
+            observed = await asyncio.to_thread(
+                store.transition_command, command_id, "observed"
+            )
+            if observed and observed["state"] == "observed":
+                await _command_event(command_id, command, "observed", result)
+
+
+async def _submit_command(
+    command: str,
+    background_tasks: BackgroundTasks,
+    payload: Optional[dict] = None,
+) -> dict:
+    payload = payload or {}
+    if command in {"mow", "park_duration"}:
+        _validate_manual_duration(float(payload.get("duration_hours", 0)))
+    pending = await asyncio.to_thread(store.find_pending_command, command, payload)
+    if pending is not None:
+        return _command_public(pending)
+
+    _require_connection()
+    record, created = await asyncio.to_thread(
+        store.begin_command,
+        command,
+        payload,
+        _COMMAND_EXPECTATIONS[command],
+    )
+    if created:
+        await _command_event(record["command_id"], command, "sent", payload)
+        background_tasks.add_task(
+            _run_lifecycle_command,
+            record["command_id"],
+            command,
+            payload,
+        )
+    return _command_public(record)
+
+
+def _expected_value(status: dict, path: str):
+    value = status
+    for part in path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def _command_was_observed(status: dict, expected: Optional[dict]) -> bool:
+    if not expected:
+        return True
+    return all(_expected_value(status, path) == value for path, value in expected.items())
+
+
+async def _refresh_command_record(command_id: str) -> Optional[dict]:
+    record = await asyncio.to_thread(store.get_command_record, command_id)
+    if record is None or record["state"] in store.COMMAND_TERMINAL_STATES:
+        return record
+
+    now = int(dt.datetime.now().timestamp())
+    if now - record["sent_at"] >= _COMMAND_OBSERVATION_TIMEOUT_S:
+        timed_out = await asyncio.to_thread(
+            store.transition_command,
+            command_id,
+            "timed_out",
+            now,
+            "Observation timed out",
+            None,
+        )
+        if timed_out and timed_out["state"] == "timed_out":
+            await _command_event(command_id, record["command"], "timed_out")
+        return timed_out
+
+    if record["state"] != "accepted":
+        return record
+    if not _connected or _mower is None or not _mower.is_connected():
+        return record
+
+    try:
+        status = await _read_status()
+    except Exception:
+        return record
+    if not _command_was_observed(status, record.get("expected")):
+        return record
+    observed = await asyncio.to_thread(
+        store.transition_command, command_id, "observed"
+    )
+    if observed and observed["state"] == "observed":
+        await _command_event(
+            command_id, record["command"], "observed", record.get("result")
+        )
+    return observed
+
+
+@app.post("/api/command/mow", status_code=202)
+async def command_mow(req: MowRequest, background_tasks: BackgroundTasks):
+    return await _submit_command("mow", background_tasks, req.model_dump())
+
+
+@app.post("/api/command/pause", status_code=202)
+async def command_pause(background_tasks: BackgroundTasks):
+    return await _submit_command("pause", background_tasks)
+
+
+@app.post("/api/command/resume", status_code=202)
+async def command_resume(background_tasks: BackgroundTasks):
+    return await _submit_command("resume", background_tasks)
+
+
+@app.post("/api/command/park", status_code=202)
+async def command_park(background_tasks: BackgroundTasks):
+    return await _submit_command("park", background_tasks)
+
+
+@app.post("/api/command/park_home", status_code=202)
+async def command_park_home(background_tasks: BackgroundTasks):
+    return await _submit_command("park_home", background_tasks)
+
+
+@app.post("/api/command/park_duration", status_code=202)
+async def command_park_duration(req: ParkDurationRequest, background_tasks: BackgroundTasks):
+    return await _submit_command("park_duration", background_tasks, req.model_dump())
+
+
+@app.get("/api/commands/{command_id}")
+async def get_command_status(command_id: str):
+    record = await _refresh_command_record(command_id)
+    if record is None:
+        raise HTTPException(404, f"No command with id {command_id}")
+    return _command_public(record)
+
+
+@app.get("/api/events")
+async def get_events(
+    since: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    source: Optional[Literal["command", "planner", "mower"]] = None,
+    cursor: Optional[int] = Query(None, ge=1),
+):
+    since_ts = None
+    if since:
+        candidate = since.replace("Z", "+00:00")
+        if " " in candidate and candidate.rsplit(" ", 1)[-1].count(":") == 1:
+            date_part, offset = candidate.rsplit(" ", 1)
+            candidate = f"{date_part}+{offset}"
+        try:
+            since_ts = int(dt.datetime.fromisoformat(candidate).timestamp())
+        except ValueError as exc:
+            raise HTTPException(422, "since must be an ISO 8601 timestamp") from exc
+    page = await asyncio.to_thread(
+        store.list_events,
+        limit,
+        source,
+        since_ts,
+        cursor,
+    )
+    return {
+        "supported": True,
+        "items": [
+            {**item, "ts": _epoch_iso(item["ts"])} for item in page["items"]
+        ],
+        "next": page["next"],
+    }
 
 
 # ─── Schedule ─────────────────────────────────────────────────────────────────
@@ -2731,18 +2998,22 @@ def _ha_planner_snapshot() -> dict:
 
 
 async def _ha_run_command(name: str, args: dict) -> str:
-    handlers = {
-        "mow": lambda: command_mow(MowRequest(**args)),
-        "pause": command_pause,
-        "resume": command_resume,
-        "park": command_park,
-        "park_home": command_park_home,
-    }
+    if name not in _COMMAND_EXPECTATIONS:
+        raise RuntimeError(f"Unsupported command: {name}")
+    background_tasks = BackgroundTasks()
     try:
-        result = await handlers[name]()
+        submitted = await _submit_command(name, background_tasks, args)
+        await background_tasks()
     except HTTPException as exc:
         raise RuntimeError(exc.detail) from exc
-    return result.get("message", "ok")
+
+    record = await asyncio.to_thread(store.get_command_record, submitted["command_id"])
+    if record is None:
+        raise RuntimeError("Command record disappeared")
+    if record["state"] == "failed":
+        raise RuntimeError(record.get("error") or f"{name} failed")
+    result = record.get("result") or {}
+    return result.get("message", f"{name} accepted")
 
 
 async def _ha_set_planner_enabled(enabled: bool) -> None:

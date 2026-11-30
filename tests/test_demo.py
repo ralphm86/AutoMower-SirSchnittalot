@@ -198,7 +198,13 @@ def test_demo_connect_status_and_command(demo_web, client):
     assert status["manufacturer"] == "Husqvarna"
     assert status["battery_level"] == 100
 
-    assert client.post("/api/command/mow", json={"duration_hours": 1}).status_code == 200
+    command_response = client.post("/api/command/mow", json={"duration_hours": 1})
+    assert command_response.status_code == 202
+    command_id = command_response.json()["command_id"]
+    assert client.get(f"/api/commands/{command_id}").json()["state"] in {
+        "accepted",
+        "observed",
+    }
     assert client.get("/api/status").json()["state"] == "IN_OPERATION"
 
     assert client.post("/api/disconnect").status_code == 200

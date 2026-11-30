@@ -190,10 +190,10 @@ def save_config(config: dict) -> None:
 # The data now lives in the session store; these wrappers preserve the original
 # call signatures so the planner's logic is unaffected by that move.
 
-def _log_event(kind: str, detail: str = "") -> None:
-    """Append a timeline event without letting bookkeeping break the caller."""
+def _log_event(kind: str, detail: str = "", result: str = "observed") -> None:
+    """Append a planner-owned event without letting bookkeeping break the caller."""
     try:
-        store.record_event(kind, detail)
+        store.record_event(kind, detail, source="planner", result=result)
     except Exception as exc:
         logger.debug("Event log failed (ignored): %s", exc)
 
@@ -1981,6 +1981,11 @@ class PlannerAgent:
                         duration_sec=next_sess["duration_sec"],
                         reason=next_sess.get("reason"),
                     )
+                    _log_event(
+                        "plan_dispatch",
+                        f"{next_sess['date']} {next_sess['start_dt'].strftime('%H:%M')} "
+                        f"for {next_sess['duration_sec'] // 60} min",
+                    )
                 except Exception as exc:
                     logger.debug("Plan record failed (ignored): %s", exc)
                 logger.info(
@@ -1999,6 +2004,8 @@ class PlannerAgent:
 
     def _set_result(self, msg: str) -> str:
         self.last_result = msg
+        result = "failed" if "failed" in msg.lower() or msg.lower().startswith("error:") else "observed"
+        _log_event("planner_run", msg, result=result)
         logger.info("Planner: %s", msg)
         return msg
 

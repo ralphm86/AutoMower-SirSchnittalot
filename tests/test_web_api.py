@@ -6,6 +6,7 @@ auth middleware, response shaping) while the BLE ``Mower`` is replaced by an
 ``AsyncMock`` — so no Bluetooth hardware is required.
 """
 
+import datetime as dt
 import time
 
 import bcrypt
@@ -354,12 +355,192 @@ class TestConnection:
         assert web._connected is False
 
 
+# ─── Command lifecycle ───────────────────────────────────────────────────────
+def _wait_for_command(client, command_id, expected_states, timeout=2.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = client.get(f"/api/commands/{command_id}").json()
+        if last["state"] in expected_states:
+            return last
+        time.sleep(0.01)
+    pytest.fail(f"Command {command_id} did not reach {expected_states}: {last}")
+
+
+def _accepted_command(client, response):
+    assert response.status_code == 202
+    submitted = response.json()
+    assert submitted["state"] == "sent"
+    return _wait_for_command(
+        client, submitted["command_id"], {"accepted", "observed"}
+    )
+
+
+class TestCommandLifecycle:
+    def test_pause_returns_202_and_observes_authoritative_state(
+        self, web, connected_client
+    ):
+        web._mower.mower_state.return_value = MowerState.PAUSED
+        response = connected_client.post("/api/command/pause")
+        assert response.status_code == 202
+        body = response.json()
+        assert body["state"] == "sent"
+        assert body["command_id"].startswith("c-")
+        command = _wait_for_command(
+            connected_client, body["command_id"], {"observed"}
+        )
+        assert command["command"] == "pause"
+        assert command["accepted_at"] is not None
+        assert command["observed_at"] is not None
+        assert command["expected"] == {"activity": "paused"}
+        assert command["error"] is None
+        events = connected_client.get(
+            "/api/events?source=command&limit=10"
+        ).json()["items"]
+        assert {event["result"] for event in events} >= {"sent", "accepted", "observed"}
+        assert all(event["command_id"] == body["command_id"] for event in events)
+
+    def test_duplicate_pending_submission_reuses_command_id(
+        self, web, connected_client
+    ):
+        first = connected_client.post("/api/command/pause").json()
+        second = connected_client.post("/api/command/pause").json()
+        assert second["command_id"] == first["command_id"]
+        web._mower.mower_pause.assert_awaited_once()
+
+        web._connected = False
+        after_disconnect = connected_client.post("/api/command/pause")
+        assert after_disconnect.status_code == 202
+        assert after_disconnect.json()["command_id"] == first["command_id"]
+        web._mower.mower_pause.assert_awaited_once()
+
+    def test_ble_failure_records_failed_without_claiming_observation(
+        self, web, connected_client
+    ):
+        web._mower.mower_pause.side_effect = RuntimeError("BLE rejected pause")
+        submitted = connected_client.post("/api/command/pause").json()
+        command = _wait_for_command(
+            connected_client, submitted["command_id"], {"failed"}
+        )
+        assert command["accepted_at"] is None
+        assert command["observed_at"] is None
+        assert "BLE rejected pause" in command["error"]
+
+    def test_pending_command_times_out_instead_of_claiming_success(
+        self, web, connected_client, monkeypatch
+    ):
+        submitted = connected_client.post("/api/command/park_home").json()
+        monkeypatch.setattr(web, "_COMMAND_OBSERVATION_TIMEOUT_S", 0)
+        command = _wait_for_command(
+            connected_client, submitted["command_id"], {"timed_out"}
+        )
+        assert command["observed_at"] is None
+        assert "timed out" in command["error"].lower()
+
+    def test_disconnected_status_cannot_observe_a_command(
+        self, web, connected_client, isolated_store
+    ):
+        web._mower.mower_state.return_value = MowerState.PAUSED
+        submitted = connected_client.post("/api/command/pause").json()
+        persisted = isolated_store.get_command_record(submitted["command_id"])
+        assert persisted["state"] == "accepted"
+        web._connected = False
+        still_accepted = connected_client.get(
+            f"/api/commands/{submitted['command_id']}"
+        ).json()
+        assert still_accepted["state"] == "accepted"
+        assert still_accepted["observed_at"] is None
+
+    def test_smart_skip_without_active_session_is_an_observed_noop(
+        self, web, connected_client, monkeypatch
+    ):
+        monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": True})
+        web.planner._active_session = None
+        submitted = connected_client.post("/api/command/park").json()
+        command = _wait_for_command(
+            connected_client, submitted["command_id"], {"observed"}
+        )
+        assert command["action"] == "no_active_session"
+        web._mower.mower_park_home.assert_not_awaited()
+
+    def test_rejected_smart_command_does_not_mutate_planner_state(
+        self, web, connected_client, monkeypatch
+    ):
+        import datetime as dt
+
+        monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": True})
+        original = {
+            "date": dt.date.today().isoformat(),
+            "dow_name": "Manual",
+            "start_dt": dt.datetime.now(),
+            "duration_sec": 1800,
+        }
+        web.planner._active_session = original
+        web.planner.set_user_inhibit("paused_by_user")
+        web._mower.mower_park_home.side_effect = RuntimeError("rejected")
+
+        submitted = connected_client.post("/api/command/park_home").json()
+        _wait_for_command(connected_client, submitted["command_id"], {"failed"})
+        assert web.planner._active_session is original
+        assert web.planner._user_inhibit_reason == "paused_by_user"
+
+    def test_unknown_command_id_is_404(self, client):
+        assert client.get("/api/commands/c-missing").status_code == 404
+
+
+class TestEventHistoryContract:
+    def test_events_are_bounded_filtered_and_redacted(self, client, isolated_store):
+        ts = 1_700_000_000
+        isolated_store.record_event(
+            "mow",
+            "mower=AA:BB:CC:DD:EE:FF pin=1234",
+            ts=ts,
+            source="command",
+            result="accepted",
+            command_id="c-1",
+        )
+        isolated_store.record_event(
+            "planner_run", "Planned 2 sessions", ts=ts + 10, source="planner"
+        )
+        isolated_store.record_event("activity", "MOWING", ts=ts + 20)
+
+        response = client.get("/api/events?limit=1&source=command")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["supported"] is True
+        assert len(body["items"]) == 1
+        assert body["items"][0]["source"] == "command"
+        assert body["items"][0]["kind"] == "mow"
+        assert body["items"][0]["result"] == "accepted"
+        assert body["items"][0]["ts"].startswith("2023-")
+        assert "AA:BB:CC:DD:EE:FF" not in body["items"][0]["detail"]
+        assert "1234" not in body["items"][0]["detail"]
+
+    def test_events_cursor_advances_newest_first(self, client, isolated_store):
+        for offset in range(3):
+            isolated_store.record_event(
+                f"event-{offset}", ts=1_700_000_000 + offset, source="planner"
+            )
+        first = client.get("/api/events?limit=2").json()
+        assert [item["kind"] for item in first["items"]] == ["event-2", "event-1"]
+        assert first["next"] is not None
+        second = client.get(f"/api/events?limit=2&cursor={first['next']}").json()
+        assert [item["kind"] for item in second["items"]] == ["event-0"]
+
+    def test_events_since_and_source_are_validated(self, client, isolated_store):
+        isolated_store.record_event("old", ts=1_700_000_000, source="planner")
+        isolated_store.record_event("new", ts=1_700_003_600, source="planner")
+        since = dt.datetime.fromtimestamp(1_700_001_800).astimezone().isoformat()
+        body = client.get(f"/api/events?since={since}&source=planner").json()
+        assert [item["kind"] for item in body["items"]] == ["new"]
+        assert client.get("/api/events?source=unknown").status_code == 422
+
+
 # ─── Commands: classic mode ───────────────────────────────────────────────────
 class TestClassicCommands:
     def test_mow_calls_override(self, connected_client, web):
         r = connected_client.post("/api/command/mow", json={"duration_hours": 2})
-        assert r.status_code == 200
-        body = r.json()
+        body = _accepted_command(connected_client, r)
         assert body["control_mode"] == "classic"
         web._mower.mower_override.assert_awaited_once_with(2)
 
@@ -369,23 +550,23 @@ class TestClassicCommands:
 
     def test_pause(self, connected_client, web):
         r = connected_client.post("/api/command/pause")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         web._mower.mower_pause.assert_awaited_once()
 
     def test_resume(self, connected_client, web):
         r = connected_client.post("/api/command/resume")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         web._mower.mower_resume.assert_awaited_once()
 
     def test_park(self, connected_client, web):
         r = connected_client.post("/api/command/park")
-        assert r.status_code == 200
-        assert r.json()["action"] == "park_until_next_start"
+        body = _accepted_command(connected_client, r)
+        assert body["action"] == "park_until_next_start"
         web._mower.mower_park.assert_awaited_once()
 
     def test_park_home(self, connected_client, web):
         r = connected_client.post("/api/command/park_home")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         web._mower.mower_park_home.assert_awaited_once()
 
 
@@ -405,8 +586,8 @@ class TestSmartCommands:
     ):
         smart._user_inhibited = True
         r = connected_client.post("/api/command/mow", json={"duration_hours": 1.5})
-        assert r.status_code == 200
-        assert r.json()["control_mode"] == "smart"
+        body = _accepted_command(connected_client, r)
+        assert body["control_mode"] == "smart"
         assert smart._user_inhibited is False
         assert smart._user_inhibit_reason is None
         assert smart._user_inhibit_until is None
@@ -416,7 +597,7 @@ class TestSmartCommands:
 
     def test_pause_sets_user_inhibit(self, connected_client, web, smart):
         r = connected_client.post("/api/command/pause")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         assert smart._user_inhibited is True
         assert smart._user_inhibit_reason == "paused_by_user"
         assert smart._user_inhibit_until is None
@@ -424,7 +605,7 @@ class TestSmartCommands:
     def test_resume_clears_user_inhibit(self, connected_client, web, smart):
         smart.set_user_inhibit("parked_until_resumed")
         r = connected_client.post("/api/command/resume")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         assert smart._user_inhibited is False
         assert smart._user_inhibit_reason is None
         assert smart._user_inhibit_until is None
@@ -442,14 +623,14 @@ class TestSmartCommands:
         r = connected_client.post(
             "/api/command/park_duration", json={"duration_hours": 0.25}
         )
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         assert smart._user_inhibit_reason == "parked_until"
         assert smart._user_inhibit_until > dt.datetime.now()
 
     def test_park_no_active_session_is_noop(self, connected_client, web, smart):
         r = connected_client.post("/api/command/park")
-        assert r.status_code == 200
-        assert r.json()["action"] == "no_active_session"
+        body = _wait_for_command(connected_client, r.json()["command_id"], {"observed"})
+        assert body["action"] == "no_active_session"
         web._mower.mower_park_home.assert_not_awaited()
 
     def test_park_cancels_active_session(self, connected_client, web, smart):
@@ -462,15 +643,15 @@ class TestSmartCommands:
             "duration_sec": 3600,
         }
         r = connected_client.post("/api/command/park")
-        assert r.status_code == 200
-        assert r.json()["action"] == "session_cancelled"
+        body = _accepted_command(connected_client, r)
+        assert body["action"] == "session_cancelled"
         assert smart._active_session is None
         web._mower.mower_park_home.assert_awaited_once()
 
     def test_park_home_inhibits_and_clears_session(self, connected_client, web, smart):
         smart._active_session = {"x": 1}
         r = connected_client.post("/api/command/park_home")
-        assert r.status_code == 200
+        _accepted_command(connected_client, r)
         assert smart._user_inhibited is True
         assert smart._user_inhibit_reason == "parked_until_resumed"
         assert smart._user_inhibit_until is None
@@ -503,7 +684,9 @@ class TestCapabilitiesAndDurations:
     def test_manual_duration_boundaries_are_accepted(
         self, connected_client, path, duration
     ):
-        assert connected_client.post(path, json={"duration_hours": duration}).status_code == 200
+        response = connected_client.post(path, json={"duration_hours": duration})
+        assert response.status_code == 202
+        assert response.json()["state"] == "sent"
 
 
 # ─── Schedule ─────────────────────────────────────────────────────────────────

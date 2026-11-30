@@ -113,6 +113,45 @@ class TestMowHistoryProjection:
 
 # ─── Plans and events ─────────────────────────────────────────────────────────
 class TestPlansAndEvents:
+    def test_v1_schema_migrates_command_and_event_contracts(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "v1.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE event (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER,
+                    ts INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    detail TEXT
+                );
+                INSERT INTO event (session_id, ts, kind, detail)
+                VALUES (NULL, 1700000000, 'activity', 'MOWING');
+                PRAGMA user_version = 1;
+            """)
+
+        store.init_db(db_path, import_legacy=False)
+
+        assert store._db().execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
+        event_columns = {
+            row["name"] for row in store._db().execute("PRAGMA table_info(event)")
+        }
+        assert {"source", "result", "command_id"} <= event_columns
+        command_columns = {
+            row["name"]
+            for row in store._db().execute("PRAGMA table_info(command_record)")
+        }
+        assert {"command_id", "command", "state", "expected_json", "sent_at"} <= command_columns
+        existing = store._db().execute(
+            "SELECT source, result, detail FROM event"
+        ).fetchone()
+        assert dict(existing) == {
+            "source": "mower",
+            "result": "observed",
+            "detail": "MOWING",
+        }
+
     def test_session_claims_a_recent_plan(self):
         t0 = int(dt.datetime.now().timestamp())
         plan_id = store.record_plan(t0, 3600, reason="interval due", dispatched_ts=t0 - 300)
@@ -168,6 +207,135 @@ class TestPlansAndEvents:
 
     def test_session_detail_is_none_for_unknown_id(self):
         assert store.session_detail(999) is None
+
+
+class TestCommandRecordsAndEvents:
+    def test_command_lifecycle_persists_and_reuses_pending_request(self):
+        record, created = store.begin_command(
+            "mow",
+            {"duration_hours": 1.5},
+            {"activity": "mowing"},
+            sent_at=1_700_000_000,
+        )
+        duplicate, duplicate_created = store.begin_command(
+            "mow",
+            {"duration_hours": 1.5},
+            {"activity": "mowing"},
+            sent_at=1_700_000_005,
+        )
+        assert created is True
+        assert duplicate_created is False
+        assert duplicate["command_id"] == record["command_id"]
+
+        accepted = store.transition_command(
+            record["command_id"],
+            "accepted",
+            at=1_700_000_001,
+            result={"action": "mow", "message": "Mowing"},
+        )
+        assert accepted["state"] == "accepted"
+        assert accepted["accepted_at"] == 1_700_000_001
+        assert accepted["result"] == {"action": "mow", "message": "Mowing"}
+
+        observed = store.transition_command(
+            record["command_id"], "observed", at=1_700_000_004
+        )
+        assert observed["state"] == "observed"
+        assert observed["observed_at"] == 1_700_000_004
+        assert store.get_command_record(record["command_id"])["state"] == "observed"
+
+        changed = store.transition_command(
+            record["command_id"], "failed", at=1_700_000_010, error="late failure"
+        )
+        assert changed["state"] == "observed"
+        assert changed["error"] is None
+
+    def test_terminal_command_allows_a_new_idempotency_key_use(self):
+        first, _ = store.begin_command("pause", {}, {"activity": "paused"})
+        store.transition_command(first["command_id"], "failed", error="busy")
+        second, created = store.begin_command("pause", {}, {"activity": "paused"})
+        assert created is True
+        assert second["command_id"] != first["command_id"]
+
+    def test_old_pending_commands_expire(self):
+        record, _ = store.begin_command(
+            "pause", {}, {"activity": "paused"}, sent_at=1000
+        )
+        assert store.expire_pending_commands(120, now_ts=1121) == 1
+        expired = store.get_command_record(record["command_id"])
+        assert expired["state"] == "timed_out"
+        assert expired["failed_at"] == 1121
+        assert "timed out" in expired["error"].lower()
+        event = store.list_events(source="command")["items"][0]
+        assert event["command_id"] == record["command_id"]
+        assert event["result"] == "timed_out"
+
+    def test_terminal_commands_are_pruned_with_events(self, tmp_path):
+        db_path = tmp_path / "prune.db"
+        store.init_db(db_path, import_legacy=False)
+        sent = int(dt.datetime.now().timestamp()) - 10 * 86400
+        record, _ = store.begin_command("pause", {}, sent_at=sent)
+        store.transition_command(record["command_id"], "failed", at=sent + 1)
+        store.prune(event_days=1, sample_days=1, fix_days=1)
+        assert store.get_command_record(record["command_id"]) is None
+
+    def test_command_survives_store_reopen(self, tmp_path):
+        db_path = tmp_path / "commands.db"
+        store.init_db(db_path, import_legacy=False)
+        record, _ = store.begin_command("resume", {}, {"mode": "AUTO"})
+        store.transition_command(record["command_id"], "accepted")
+        command_id = record["command_id"]
+
+        store.close_db()
+        store.init_db(db_path, import_legacy=False)
+
+        persisted = store.get_command_record(command_id)
+        assert persisted["command"] == "resume"
+        assert persisted["state"] == "accepted"
+
+    def test_events_support_source_filter_cursor_and_redaction(self):
+        t0 = 1_700_000_000
+        store.record_event(
+            "mow",
+            "duration=1h address=AA:BB:CC:DD:EE:FF pin=1234",
+            ts=t0,
+            source="command",
+            result="sent",
+            command_id="c-1",
+        )
+        store.record_event("plan", "Planned 2 sessions", ts=t0 + 1, source="planner")
+        store.record_event("MOWING", "MOWING", ts=t0 + 2, source="mower")
+
+        page = store.list_events(limit=1, source="command")
+        assert len(page["items"]) == 1
+        assert page["items"][0]["source"] == "command"
+        assert page["items"][0]["result"] == "sent"
+        assert "AA:BB:CC:DD:EE:FF" not in page["items"][0]["detail"]
+        assert "1234" not in page["items"][0]["detail"]
+        assert page["next"] is None
+
+        all_events = store.list_events(limit=2)
+        assert [item["source"] for item in all_events["items"]] == ["mower", "planner"]
+        assert all_events["next"] is not None
+        next_page = store.list_events(limit=2, cursor=int(all_events["next"]))
+        assert [item["source"] for item in next_page["items"]] == ["command"]
+
+    def test_since_filter_excludes_older_events(self):
+        store.record_event("old", ts=1_700_000_000, source="planner")
+        store.record_event("new", ts=1_700_003_600, source="planner")
+        page = store.list_events(since_ts=1_700_001_800, limit=10, source="planner")
+        assert [item["kind"] for item in page["items"]] == ["new"]
+
+    def test_migrated_raw_event_is_redacted_on_read(self):
+        store._db().execute(
+            "INSERT INTO event (ts, source, kind, result, detail) "
+            "VALUES (?, 'mower', 'legacy', 'observed', ?)",
+            (1_700_000_000, "address=AA:BB:CC:DD:EE:FF pin=9876"),
+        )
+        store._db().commit()
+        detail = store.list_events(limit=1)["items"][0]["detail"]
+        assert "AA:BB:CC:DD:EE:FF" not in detail
+        assert "9876" not in detail
 
 
 # ─── GPS fixes and coverage ───────────────────────────────────────────────────

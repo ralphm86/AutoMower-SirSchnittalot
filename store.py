@@ -29,6 +29,8 @@ import datetime as dt
 import json
 import logging
 import math
+import re
+import secrets
 import sqlite3
 import threading
 from pathlib import Path
@@ -40,7 +42,7 @@ from automower_ble.protocol import MowerActivity
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path("automower.db")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # A session is considered finished once the mower has not been MOWING for this
 # long.  It must comfortably exceed a full recharge so that a mow → charge → mow
@@ -127,14 +129,84 @@ CREATE TABLE IF NOT EXISTS event (
     id         INTEGER PRIMARY KEY,
     session_id INTEGER REFERENCES session(id),
     ts         INTEGER NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'mower',
     kind       TEXT NOT NULL,
-    detail     TEXT
+    result     TEXT NOT NULL DEFAULT 'observed',
+    detail     TEXT,
+    command_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_event_session ON event(session_id, ts);
+
+CREATE TABLE IF NOT EXISTS command_record (
+    command_id      TEXT PRIMARY KEY,
+    command         TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    expected_json   TEXT,
+    state           TEXT NOT NULL,
+    sent_at         INTEGER NOT NULL,
+    accepted_at     INTEGER,
+    observed_at     INTEGER,
+    failed_at       INTEGER,
+    error           TEXT,
+    result_json     TEXT,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_command_pending
+    ON command_record(state, sent_at);
+CREATE INDEX IF NOT EXISTS idx_command_idempotency
+    ON command_record(idempotency_key, state);
 """
 
 
 # ─── Connection management ────────────────────────────────────────────────────
+def _migrate_db(current_version: int) -> None:
+    """Apply in-place migrations without rebuilding session history."""
+    if current_version < 2:
+        columns = {
+            row["name"] for row in _db().execute("PRAGMA table_info(event)")
+        }
+        migrations = {
+            "source": "ALTER TABLE event ADD COLUMN source TEXT NOT NULL DEFAULT 'mower'",
+            "result": "ALTER TABLE event ADD COLUMN result TEXT NOT NULL DEFAULT 'observed'",
+            "command_id": "ALTER TABLE event ADD COLUMN command_id TEXT",
+        }
+        for column, statement in migrations.items():
+            if column not in columns:
+                _db().execute(statement)
+        _db().executescript("""
+            CREATE TABLE IF NOT EXISTS command_record (
+                command_id      TEXT PRIMARY KEY,
+                command         TEXT NOT NULL,
+                payload_json    TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                expected_json   TEXT,
+                state           TEXT NOT NULL,
+                sent_at         INTEGER NOT NULL,
+                accepted_at     INTEGER,
+                observed_at     INTEGER,
+                failed_at       INTEGER,
+                error           TEXT,
+                result_json     TEXT,
+                updated_at      INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_command_pending
+                ON command_record(state, sent_at);
+            CREATE INDEX IF NOT EXISTS idx_command_idempotency
+                ON command_record(idempotency_key, state);
+            CREATE INDEX IF NOT EXISTS idx_event_source_ts
+                ON event(source, ts);
+        """)
+
+    if current_version > SCHEMA_VERSION:
+        logger.warning(
+            "Store schema v%d is newer than supported v%d",
+            current_version,
+            SCHEMA_VERSION,
+        )
+        return
+    _db().execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
 
 def init_db(path: Path | str = DB_PATH, import_legacy: bool = True) -> None:
     """Open (creating if needed) the database and apply the schema."""
@@ -148,10 +220,9 @@ def init_db(path: Path | str = DB_PATH, import_legacy: bool = True) -> None:
         _conn.execute("PRAGMA synchronous = NORMAL")
         _conn.execute("PRAGMA foreign_keys = ON")
         _conn.execute("PRAGMA busy_timeout = 5000")
-        _conn.executescript(_SCHEMA)
         version = _conn.execute("PRAGMA user_version").fetchone()[0]
-        if version < SCHEMA_VERSION:
-            _conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        _conn.executescript(_SCHEMA)
+        _migrate_db(version)
         _conn.commit()
         logger.info("Store opened: %s (schema v%d)", path, SCHEMA_VERSION)
 
@@ -240,6 +311,168 @@ def _unclaimed_plan_id(ts: int) -> Optional[int]:
         (ts, ts - PLAN_LINK_WINDOW_S),
     ).fetchone()
     return int(row["id"]) if row else None
+
+
+# ─── Command lifecycle ────────────────────────────────────────────────────────
+COMMAND_PENDING_STATES = ("sent", "accepted")
+COMMAND_TERMINAL_STATES = ("observed", "failed", "timed_out")
+
+
+def _decode_json(value: Optional[str], fallback):
+    if value is None:
+        return fallback
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _command_from_row(row: Optional[sqlite3.Row]) -> Optional[dict]:
+    if row is None:
+        return None
+    record = dict(row)
+    record["payload"] = _decode_json(record.pop("payload_json", None), {})
+    record["expected"] = _decode_json(record.pop("expected_json", None), None)
+    record["result"] = _decode_json(record.pop("result_json", None), None)
+    return record
+
+
+def find_pending_command(command: str, payload: Optional[dict] = None) -> Optional[dict]:
+    """Return an equivalent sent/accepted command without creating a record."""
+    payload_json = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
+    idempotency_key = f"{command}:{payload_json}"
+    with _lock:
+        row = _db().execute(
+            "SELECT * FROM command_record "
+            "WHERE idempotency_key = ? AND state IN ('sent', 'accepted') "
+            "ORDER BY sent_at DESC LIMIT 1",
+            (idempotency_key,),
+        ).fetchone()
+        return _command_from_row(row)
+
+
+def begin_command(
+    command: str,
+    payload: Optional[dict] = None,
+    expected: Optional[dict] = None,
+    sent_at: Optional[int] = None,
+) -> tuple[dict, bool]:
+    """Create a command record or return an equivalent pending request."""
+    now = int(dt.datetime.now().timestamp()) if sent_at is None else sent_at
+    payload = payload or {}
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    idempotency_key = f"{command}:{payload_json}"
+    with _lock:
+        existing = find_pending_command(command, payload)
+        if existing is not None:
+            return existing, False
+
+        command_id = f"c-{secrets.token_hex(4)}"
+        _db().execute(
+            "INSERT INTO command_record "
+            "(command_id, command, payload_json, idempotency_key, expected_json, "
+            " state, sent_at, updated_at) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)",
+            (
+                command_id,
+                command,
+                payload_json,
+                idempotency_key,
+                json.dumps(expected, sort_keys=True) if expected is not None else None,
+                now,
+                now,
+            ),
+        )
+        _db().commit()
+        return _command_from_row(
+            _db().execute(
+                "SELECT * FROM command_record WHERE command_id = ?", (command_id,)
+            ).fetchone()
+        ), True
+
+
+def get_command_record(command_id: str) -> Optional[dict]:
+    return _command_from_row(
+        _db().execute(
+            "SELECT * FROM command_record WHERE command_id = ?", (command_id,)
+        ).fetchone()
+    )
+
+
+def transition_command(
+    command_id: str,
+    state: str,
+    at: Optional[int] = None,
+    error: Optional[str] = None,
+    result: Optional[dict] = None,
+) -> Optional[dict]:
+    """Advance a pending command; terminal and backwards transitions are ignored."""
+    at = int(dt.datetime.now().timestamp()) if at is None else at
+    allowed = {
+        "sent": {"accepted", "failed", "timed_out"},
+        "accepted": {"observed", "failed", "timed_out"},
+    }
+    with _lock:
+        current = _db().execute(
+            "SELECT * FROM command_record WHERE command_id = ?", (command_id,)
+        ).fetchone()
+        if current is None:
+            return None
+        if state not in allowed.get(current["state"], set()):
+            return _command_from_row(current)
+
+        timestamp_column = {
+            "accepted": "accepted_at",
+            "observed": "observed_at",
+            "failed": "failed_at",
+            "timed_out": "failed_at",
+        }[state]
+        _db().execute(
+            f"UPDATE command_record SET state = ?, {timestamp_column} = ?, "
+            "error = ?, result_json = COALESCE(?, result_json), updated_at = ? "
+            "WHERE command_id = ?",
+            (
+                state,
+                at,
+                error,
+                json.dumps(result, sort_keys=True) if result is not None else None,
+                at,
+                command_id,
+            ),
+        )
+        _db().commit()
+        return _command_from_row(
+            _db().execute(
+                "SELECT * FROM command_record WHERE command_id = ?", (command_id,)
+            ).fetchone()
+        )
+
+
+def expire_pending_commands(timeout_s: int, now_ts: Optional[int] = None) -> int:
+    """Mark old pending commands timed out and record their terminal events."""
+    now_ts = int(dt.datetime.now().timestamp()) if now_ts is None else now_ts
+    cutoff = now_ts - timeout_s
+    with _lock:
+        rows = _db().execute(
+            "SELECT command_id, command FROM command_record "
+            "WHERE state IN ('sent', 'accepted') AND sent_at <= ?",
+            (cutoff,),
+        ).fetchall()
+        if not rows:
+            return 0
+        _db().execute(
+            "UPDATE command_record SET state = 'timed_out', failed_at = ?, "
+            "updated_at = ?, error = COALESCE(error, 'Observation timed out') "
+            "WHERE state IN ('sent', 'accepted') AND sent_at <= ?",
+            (now_ts, now_ts, cutoff),
+        )
+        _db().executemany(
+            "INSERT INTO event "
+            "(session_id, ts, source, kind, result, detail, command_id) "
+            "VALUES (NULL, ?, 'command', ?, 'timed_out', 'Observation timed out', ?)",
+            [(now_ts, row["command"], row["command_id"]) for row in rows],
+        )
+        _db().commit()
+        return len(rows)
 
 
 # ─── Session lifecycle ────────────────────────────────────────────────────────
@@ -669,37 +902,100 @@ def update_session_coverage(session_id: int, cell_m: float = 1.0) -> float:
 
 
 # ─── Events ───────────────────────────────────────────────────────────────────
+_MAC_PATTERN = re.compile(r"(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+_PIN_PATTERN = re.compile(r"(?i)(\bpin\b\s*[:=]?\s*)[0-9]+")
 
-def record_event(kind: str, detail: str = "", ts: Optional[int] = None,
-                 session_id: Optional[int] = None) -> None:
-    """Append a timeline event (watchdog park, error, override, plan dispatch)."""
+
+def _redact_event_detail(detail: Any) -> str:
+    text = str(detail or "")
+    text = _MAC_PATTERN.sub("[redacted-address]", text)
+    return _PIN_PATTERN.sub(r"\1[redacted]", text)
+
+
+def record_event(
+    kind: str,
+    detail: str = "",
+    ts: Optional[int] = None,
+    session_id: Optional[int] = None,
+    source: str = "mower",
+    result: str = "observed",
+    command_id: Optional[str] = None,
+) -> int:
+    """Append a sourced timeline event and return its database id."""
     ts = ts if ts is not None else int(dt.datetime.now().timestamp())
     with _lock:
         if session_id is None:
             session = open_session_row()
             session_id = session["id"] if session else None
-        _db().execute(
-            "INSERT INTO event (session_id, ts, kind, detail) VALUES (?, ?, ?, ?)",
-            (session_id, ts, kind, detail),
+        cursor = _db().execute(
+            "INSERT INTO event "
+            "(session_id, ts, source, kind, result, detail, command_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                ts,
+                source,
+                kind,
+                result,
+                _redact_event_detail(detail),
+                command_id,
+            ),
         )
         _db().commit()
+        return int(cursor.lastrowid)
 
 
 def events_for_session(session_id: int) -> list[dict]:
     rows = _db().execute(
-        "SELECT ts, kind, detail FROM event WHERE session_id = ? ORDER BY ts",
+        "SELECT id, ts, source, kind, result, detail, command_id FROM event "
+        "WHERE session_id = ? ORDER BY ts, id",
         (session_id,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [
+        {**dict(row), "detail": _redact_event_detail(row["detail"])}
+        for row in rows
+    ]
+
+
+def list_events(
+    limit: int = 50,
+    source: Optional[str] = None,
+    since_ts: Optional[int] = None,
+    cursor: Optional[int] = None,
+) -> dict:
+    """Return a bounded, newest-first page of sourced activity events."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    if since_ts is not None:
+        clauses.append("ts > ?")
+        params.append(since_ts)
+    if cursor is not None:
+        clauses.append("id < ?")
+        params.append(cursor)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = _db().execute(
+        "SELECT id, ts, session_id, source, kind, result, detail, command_id "
+        f"FROM event {where} ORDER BY id DESC LIMIT ?",
+        (*params, limit + 1),
+    ).fetchall()
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    items = [
+        {**dict(row), "detail": _redact_event_detail(row["detail"])}
+        for row in page_rows
+    ]
+    return {
+        "items": items,
+        "next": str(page_rows[-1]["id"]) if has_more and page_rows else None,
+    }
 
 
 def recent_events(limit: int = 200) -> list[dict]:
     """Latest events across all sessions, newest first."""
-    rows = _db().execute(
-        "SELECT ts, session_id, kind, detail FROM event ORDER BY ts DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    return list_events(limit=limit)["items"]
 
 
 # ─── Session queries ──────────────────────────────────────────────────────────
@@ -847,7 +1143,13 @@ def prune(sample_days: int = SAMPLE_RETAIN_DAYS,
     with _lock:
         _db().execute("DELETE FROM sample WHERE ts < ?", (now - sample_days * 86400,))
         _db().execute("DELETE FROM fix WHERE ts < ?", (now - fix_days * 86400,))
-        _db().execute("DELETE FROM event WHERE ts < ?", (now - event_days * 86400,))
+        event_cutoff = now - event_days * 86400
+        _db().execute("DELETE FROM event WHERE ts < ?", (event_cutoff,))
+        _db().execute(
+            "DELETE FROM command_record WHERE state IN ('observed', 'failed', 'timed_out') "
+            "AND sent_at < ?",
+            (event_cutoff,),
+        )
         _db().commit()
 
 

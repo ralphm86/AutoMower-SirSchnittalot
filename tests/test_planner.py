@@ -11,6 +11,7 @@ import datetime as dt
 import pytest
 
 import planner
+import store
 from planner import (
     plan_schedule,
     parse_forecast,
@@ -318,6 +319,10 @@ class TestWinterMode:
         monkeypatch.setattr(planner, "fetch_forecast", _boom)
         agent = planner.PlannerAgent()
         assert "Winter mode" in await agent.run_once()
+        event = store.list_events(source="planner")["items"][0]
+        assert event["kind"] == "planner_run"
+        assert event["result"] == "observed"
+        assert "Winter mode" in event["detail"]
 
     def test_clear_sessions_drops_planned_and_active(self, monkeypatch):
         monkeypatch.setattr(planner, "save_planned_sessions", lambda *_a, **_k: None, raising=False)
