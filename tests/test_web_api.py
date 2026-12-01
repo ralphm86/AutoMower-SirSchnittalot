@@ -1704,11 +1704,22 @@ class TestAuth:
 
 # ─── HTML page rendering (smoke) ──────────────────────────────────────────────
 class TestPagesRender:
-    def test_index_renders(self, client):
+    def test_index_renders_new_gui(self, client):
         r = client.get("/")
         assert r.status_code == 200
         assert "Sir Schnittalot" in r.text
+        assert 'aria-label="Main navigation"' in r.text
+        assert "/gui-assets/gui.js" in r.text
+
+    def test_legacy_ui_remains_available(self, client):
+        r = client.get("/legacy")
+        assert r.status_code == 200
         assert 'id="nav-conn-badge"' in r.text
+
+    def test_static_mount_exposes_assets_not_repository_files(self, client):
+        assert client.get("/static/logo.png").status_code == 200
+        assert client.get("/static/planner_config.json").status_code == 404
+        assert client.get("/static/web_app.py").status_code == 404
 
     def test_login_page_renders(self, web):
         web._auth_hash = bcrypt.hashpw(b"pw", bcrypt.gensalt())

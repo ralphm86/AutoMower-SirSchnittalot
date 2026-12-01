@@ -738,6 +738,46 @@ class TestResponsiveNavigation:
             )
             assert dimensions["scroll"] <= dimensions["client"] + 1
 
+        _json_route(
+            page,
+            "**/api/planner/config",
+            {"enabled": False, "adaptive_enabled": False, "available_windows": []},
+        )
+        _json_route(
+            page,
+            "**/api/schedule",
+            {
+                "owner": "classic",
+                "placeholder": False,
+                "task_count": 1,
+                "tasks": [
+                    {
+                        "start_time": "09:00",
+                        "start_seconds": 32400,
+                        "duration_seconds": 7200,
+                        "duration_str": "2h",
+                        "monday": True,
+                        "tuesday": False,
+                        "wednesday": False,
+                        "thursday": False,
+                        "friday": False,
+                        "saturday": False,
+                        "sunday": False,
+                    }
+                ],
+            },
+        )
+        for route in ("planning/rules", "planning/calendar", "activity/performance"):
+            page.goto(f"{live_server}/#{route}")
+            _visible_section(page, route.split("/", 1)[0])
+            dimensions = page.evaluate(
+                """() => ({
+                    scroll: document.documentElement.scrollWidth,
+                    client: document.documentElement.clientWidth
+                })"""
+            )
+            assert dimensions["scroll"] <= dimensions["client"] + 1
+
     def test_navigation_links_keep_44px_touch_targets(self, page, live_server, width):
         page.set_viewport_size({"width": width, "height": 900})
         _open_gui(page, live_server)

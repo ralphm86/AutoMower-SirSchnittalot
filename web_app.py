@@ -726,7 +726,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Sir Schnittalot", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory="."), name="static")
+app.mount("/gui-assets", StaticFiles(directory="static"), name="gui-assets")
+app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
 
 
@@ -739,7 +740,7 @@ async def _auth_middleware(request: Request, call_next):
     # Record web activity for BLE idle sleep on any non-static request.
     # This covers both authenticated API calls and plain page loads; GPS ingest
     # is machine traffic and must not keep BLE awake or lift the idle suspend.
-    if not path.startswith("/static/") and not is_ingest:
+    if not path.startswith(("/static/", "/gui-assets/")) and not is_ingest:
         _last_web_activity = time.time()
         if _ble_idle_suspend:
             _ble_idle_suspend = False
@@ -756,7 +757,7 @@ async def _auth_middleware(request: Request, call_next):
         # Auth not configured — pass all requests through.
         return await call_next(request)
     # Public paths: login form + static assets
-    if path in ("/login", "/logout") or path.startswith("/static/"):
+    if path in ("/login", "/logout") or path.startswith(("/static/", "/gui-assets/")):
         return await call_next(request)
     if not _verify_session_token(request.cookies.get(_SESSION_COOKIE)):
         if path.startswith("/api/"):
@@ -863,6 +864,11 @@ async def get_capabilities():
 # ─── HTML page ────────────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
+    return templates.TemplateResponse(request, "gui.html")
+
+
+@app.get("/legacy", response_class=HTMLResponse)
+async def legacy_index(request: Request):
     return templates.TemplateResponse(request, "index.html")
 
 
