@@ -495,10 +495,15 @@ python mower_test_cli.py
 | `automower_ble/models.py` | Mapping of `(deviceType, deviceVariant)` codes to human-readable model names |
 | `automower_ble/error_codes.py` | Enumeration of mower error / message codes |
 | `automower_ble/helpers.py` | Shared encoding/CRC helpers |
-| `web_app.py` | FastAPI web server — REST API + HTML page serving. Manages connection state, auto-reconnect, BLE idle sleep, time sync, runtime sampling |
+| `web_app.py` | FastAPI composition, REST routes, shared mower state, authentication, and lifespan/background coordination |
+| `web_models.py` | Validated request DTOs for connection, calendar, planner, and GPS endpoints |
+| `web_dto.py` | Pure public-response serializers for status, commands, sessions, and calendar records |
+| `web_services.py` | Injected orchestration for Smart/Classic calendar ownership transitions and recovery |
 | `planner.py` | Weather-based planning agent (`PlannerAgent`) and real-time watchdog (`WeatherWatchdog`) |
 | `growth.py` | Lawn growth model (growth index from temperature and a soil-water bucket) and mowing backlog used by adaptive mowing |
-| `templates/index.html` | Single-page Bootstrap 5 UI (7 tabs: Connect, Status, Commands, Schedule, Statistics, Messages, Planner) |
+| `store.py` | SQLite persistence for sessions, segments, samples, GPS fixes, command lifecycle, events, and calendar backups |
+| `templates/gui.html` | Production five-section hash-routed GUI served at `/` |
+| `templates/index.html` | Temporary legacy UI served at `/legacy` during cutover stabilization |
 | `templates/login.html` | Password login page (shown when authentication is enabled) |
 | `ble_scanner.py` | Standalone CLI scanner that lists nearby Husqvarna BLE devices |
 | `mower_test_cli.py` | Interactive CLI for exercising mower commands without the web app |

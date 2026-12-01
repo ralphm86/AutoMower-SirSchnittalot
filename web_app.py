@@ -29,7 +29,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import bcrypt
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from pydantic import BaseModel, Field, field_validator
 import subprocess
 from bleak import BleakScanner
 
@@ -58,6 +57,29 @@ from planner import (
 )
 import growth as growth_model
 import store
+import web_dto
+from web_dto import (
+    backup_public as _backup_public,
+    command_event_detail as _command_event_detail,
+    command_public as _command_public,
+    epoch_iso as _epoch_iso,
+    session_summary as _session_summary,
+    task_object as _task_object,
+    task_public as _task_public,
+)
+from web_services import CalendarTransitionError, ScheduleTransitionService
+from web_models import (
+    ConnectRequest,
+    ControlModeRequest,
+    GpsBatch,
+    GpsUpdate,
+    MowRequest,
+    ParkDurationRequest,
+    PlannerConfigRequest,
+    ScheduleRequest,
+    ScheduleRestoreRequest,
+    TaskModel,
+)
 
 logger = logging.getLogger("web_app")
 
@@ -768,71 +790,7 @@ async def _auth_middleware(request: Request, call_next):
 HUSQVARNA_COMPANY_ID = 0x0426
 
 
-# ─── Pydantic models ──────────────────────────────────────────────────────────
-class ConnectRequest(BaseModel):
-    address: str
-    channel_id: int = 1197489078
-    pin: Optional[int] = None
-
-
-class TaskModel(BaseModel):
-    start_seconds: int      # seconds since midnight (0-86399)
-    duration_seconds: int   # duration in seconds
-    monday: bool = False
-    tuesday: bool = False
-    wednesday: bool = False
-    thursday: bool = False
-    friday: bool = False
-    saturday: bool = False
-    sunday: bool = False
-
-
-class ScheduleRequest(BaseModel):
-    tasks: list[TaskModel]
-
-
-class ScheduleRestoreRequest(BaseModel):
-    backup_id: str = Field(min_length=1)
-
-
-class ControlModeRequest(BaseModel):
-    target_mode: Literal["smart", "classic"]
-    restore_calendar: bool = True
-    backup_id: Optional[str] = None
-    tasks: Optional[list[TaskModel]] = None
-
-
-class CalendarTransitionError(RuntimeError):
-    def __init__(
-        self,
-        failed_step: str,
-        error: object,
-        backup_id: Optional[str] = None,
-        recoverable: bool = True,
-    ) -> None:
-        self.failed_step = failed_step
-        self.backup_id = backup_id
-        self.recoverable = recoverable
-        detail = error.detail if isinstance(error, HTTPException) else str(error)
-        super().__init__(str(detail))
-
-    def public_detail(self) -> dict:
-        return {
-            "failed_step": self.failed_step,
-            "recoverable": self.recoverable,
-            "backup_id": self.backup_id,
-            "error": str(self),
-        }
-
-
-class MowRequest(BaseModel):
-    duration_hours: float = 3.0
-
-
-class ParkDurationRequest(BaseModel):
-    duration_hours: float = 1.0
-
-
+# ─── Request validation constants ──────────────────────────────────────────────
 _MANUAL_DURATION_MIN_MINUTES = 15
 _MANUAL_DURATION_MAX_MINUTES = 720
 _MANUAL_DURATION_MIN_HOURS = _MANUAL_DURATION_MIN_MINUTES / 60
@@ -1073,91 +1031,43 @@ def _status_activity(
     state: Optional[MowerState],
     error_code: Optional[int],
 ) -> str:
-    """Map BLE state/activity into the stable public C-01 vocabulary."""
-    if error_code not in (None, 0) or state in (MowerState.FATAL_ERROR, MowerState.ERROR):
-        return "error"
-    if state == MowerState.PAUSED:
-        return "paused"
-    if activity in (MowerActivity.MOWING, MowerActivity.GOING_OUT):
-        return "mowing"
-    if activity == MowerActivity.CHARGING:
-        return "charging"
-    if activity == MowerActivity.GOING_HOME:
-        return "returning"
-    if activity == MowerActivity.PARKED:
-        return "parked"
-    if activity == MowerActivity.STOPPED_IN_GARDEN:
-        return "paused"
-    return "unknown"
+    return web_dto.status_activity(activity, state, error_code)
 
 
 def _planner_last_result(config: dict) -> str:
-    cfg = {**PLANNER_DEFAULT_CONFIG, **config}
-    if planner.last_result and planner.last_result != "Never run":
-        return planner.last_result
-    return str(cfg.get("last_plan_result") or "Never run")
+    return web_dto.planner_last_result(
+        config,
+        PLANNER_DEFAULT_CONFIG,
+        planner.last_result,
+    )
 
 
 def _planner_public_state(config: dict) -> str:
-    cfg = {**PLANNER_DEFAULT_CONFIG, **config}
-    if cfg.get("winter_mode"):
-        return "winter"
-    if not cfg.get("enabled"):
-        return "idle"
-    if getattr(planner, "_planning", False):
-        return "running"
-    if (
-        not cfg.get("available_windows")
-        or cfg.get("location_lat") is None
-        or cfg.get("location_lon") is None
-    ):
-        return "invalid_setup"
-
-    result = _planner_last_result(cfg)
-    lowered = result.lower()
-    if "never run" in lowered:
-        return "idle"
-    if "no available time windows" in lowered:
-        return "invalid_setup"
-    if "failed" in lowered or lowered.startswith("error:"):
-        return "failed"
-    if "planned 0 session" in lowered or "no upcoming sessions" in lowered:
-        return "zero_sessions"
-    return "ok"
+    return web_dto.planner_public_state(
+        config,
+        PLANNER_DEFAULT_CONFIG,
+        planner.last_result,
+        bool(getattr(planner, "_planning", False)),
+    )
 
 
 def _planner_public_inhibit(config: dict) -> Optional[str]:
-    cfg = {**PLANNER_DEFAULT_CONFIG, **config}
-    if cfg.get("winter_mode"):
-        return "winter"
-    if planner._user_inhibited:
-        reason = getattr(planner, "_user_inhibit_reason", None)
-        if reason in {"paused_by_user", "parked_until_resumed", "parked_until"}:
-            until = getattr(planner, "_user_inhibit_until", None)
-            if reason != "parked_until" or (until and until > dt.datetime.now()):
-                return reason
-        return "paused_by_user"
-    if watchdog._parked_by_watchdog:
-        return "weather_hold"
-    return None
+    return web_dto.planner_public_inhibit(
+        config,
+        PLANNER_DEFAULT_CONFIG,
+        user_inhibited=planner._user_inhibited,
+        user_inhibit_reason=getattr(planner, "_user_inhibit_reason", None),
+        user_inhibit_until=getattr(planner, "_user_inhibit_until", None),
+        parked_by_watchdog=watchdog._parked_by_watchdog,
+    )
 
 
 def _daily_target_status(config: dict) -> dict:
-    cfg = {**PLANNER_DEFAULT_CONFIG, **config}
-    growth = planner.last_growth or {}
-    owed_s = int(round(float(growth["backlog_h"]) * 3600)) if "backlog_h" in growth else None
-    threshold_s = int(round(float(growth["trigger_h"]) * 3600)) if "trigger_h" in growth else None
-    adaptive = bool(cfg.get("adaptive_enabled"))
-    target_s = owed_s if adaptive else int(round(float(cfg.get("target_hours_per_day", 2.0)) * 3600))
-    return {
-        "mode": "adaptive" if adaptive else "fixed",
-        "target_s": target_s,
-        "growth": {
-            "owed_s": owed_s,
-            "threshold_s": threshold_s,
-            "informational": not adaptive,
-        },
-    }
+    return web_dto.daily_target_status(
+        config,
+        PLANNER_DEFAULT_CONFIG,
+        planner.last_growth or {},
+    )
 
 
 def _cached_status_response() -> Optional[dict]:
@@ -1189,32 +1099,13 @@ def _smart_context_text(
     remaining_charging_min: Optional[float],
 ) -> str:
     """Human-readable planner context line shown as "Session" in the UI and HA."""
-    next_planned = planner.get_next_planned_session()
-    if planner._user_inhibited:
-        when = (
-            next_planned["start_dt"].strftime("%a %-d %b at %H:%M")
-            if next_planned else "no sessions planned"
-        )
-        return f"Parked by user — next session ({when}) will be skipped until you Resume"
-    if active_end_dt is not None:
-        mins_left = max(0, int((active_end_dt - dt.datetime.now()).total_seconds() / 60))
-        if activity == MowerActivity.CHARGING:
-            if remaining_charging_min is not None:
-                resume_dt = dt.datetime.now() + dt.timedelta(minutes=remaining_charging_min)
-                return (
-                    f"Charging until ~{resume_dt.strftime('%H:%M')}"
-                    f" — mowing until {active_end_dt.strftime('%H:%M')}"
-                )
-            return f"Charging — mowing until {active_end_dt.strftime('%H:%M')}"
-        return f"Mowing until {active_end_dt.strftime('%H:%M')} ({mins_left} min left)"
-    if next_planned:
-        start = next_planned["start_dt"]
-        return (
-            f"Next: {next_planned['dow_name']} {start.strftime('%-d %b')}"
-            f" at {start.strftime('%H:%M')}"
-            f" ({next_planned['duration_sec'] // 60} min)"
-        )
-    return "No sessions planned — run planner"
+    return web_dto.smart_context_text(
+        active_end_dt,
+        activity,
+        remaining_charging_min,
+        next_planned=planner.get_next_planned_session(),
+        user_inhibited=planner._user_inhibited,
+    )
 
 
 @app.get("/api/status")
@@ -1952,40 +1843,6 @@ _COMMAND_EXPECTATIONS = {
 }
 
 
-def _command_public(record: dict) -> dict:
-    response = {
-        "command_id": record["command_id"],
-        "command": record["command"],
-        "state": record["state"],
-        "sent_at": _epoch_iso(record["sent_at"]),
-        "accepted_at": _epoch_iso(record.get("accepted_at")),
-        "observed_at": _epoch_iso(record.get("observed_at")),
-        "expected": record.get("expected"),
-        "error": record.get("error"),
-    }
-    result = record.get("result") or {}
-    if isinstance(result, dict):
-        if "action" in result:
-            response["action"] = result["action"]
-        if "control_mode" in result:
-            response["control_mode"] = result["control_mode"]
-        if "message" in result:
-            response["message"] = result["message"]
-    return response
-
-
-def _epoch_iso(timestamp: Optional[int]) -> Optional[str]:
-    if timestamp is None:
-        return None
-    return dt.datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
-
-
-def _command_event_detail(command: str, payload: dict) -> str:
-    if command in {"mow", "park_duration"}:
-        return f"{command} duration_hours={payload.get('duration_hours')}"
-    return command
-
-
 async def _command_event(command_id: str, command: str, state: str, result=None) -> None:
     detail = (
         result.get("message")
@@ -2231,50 +2088,6 @@ async def _read_schedule_tasks() -> list[TaskInformation]:
     return tasks
 
 
-def _task_object(task: dict) -> TaskInformation:
-    return TaskInformation(
-        next_start_time=int(task["start_seconds"]),
-        duration_in_seconds=int(task["duration_seconds"]),
-        on_monday=bool(task.get("monday")),
-        on_tuesday=bool(task.get("tuesday")),
-        on_wednesday=bool(task.get("wednesday")),
-        on_thursday=bool(task.get("thursday")),
-        on_friday=bool(task.get("friday")),
-        on_saturday=bool(task.get("saturday")),
-        on_sunday=bool(task.get("sunday")),
-    )
-
-
-def _task_public(task: TaskInformation, index: Optional[int] = None) -> dict:
-    data = {
-        "start_seconds": int(task.next_start_time),
-        "start_time": _seconds_to_hhmm(task.next_start_time),
-        "duration_seconds": int(task.duration_in_seconds),
-        "duration_str": _seconds_to_duration_str(task.duration_in_seconds),
-        "monday": bool(task.on_monday),
-        "tuesday": bool(task.on_tuesday),
-        "wednesday": bool(task.on_wednesday),
-        "thursday": bool(task.on_thursday),
-        "friday": bool(task.on_friday),
-        "saturday": bool(task.on_saturday),
-        "sunday": bool(task.on_sunday),
-    }
-    if index is not None:
-        data["task_id"] = index
-    return data
-
-
-def _backup_public(backup: dict) -> dict:
-    return {
-        "backup_id": backup["backup_id"],
-        "taken_at": _epoch_iso(backup["taken_at"]),
-        "reason": backup["reason"],
-        "task_count": int(backup["task_count"]),
-        "tasks": backup["tasks"],
-        "restored_at": _epoch_iso(backup.get("restored_at")),
-    }
-
-
 async def _create_schedule_backup(reason: str) -> dict:
     try:
         tasks = await _read_schedule_tasks()
@@ -2398,6 +2211,32 @@ async def _stop_planner_for_calendar_transition() -> None:
     planner.clear_user_inhibit()
 
 
+async def _set_schedule_tasks(tasks: list) -> None:
+    await _mower.set_schedule(tasks)
+
+
+def _schedule_transition_service() -> ScheduleTransitionService:
+    return ScheduleTransitionService(
+        default_config=PLANNER_DEFAULT_CONFIG,
+        load_config=planner_load_config,
+        save_config=planner_save_config,
+        read_tasks=_read_schedule_tasks,
+        create_backup=_create_schedule_backup,
+        stop_planner=_stop_planner_for_calendar_transition,
+        apply_planner_enabled=_apply_planner_enabled,
+        set_tasks=_set_schedule_tasks,
+        get_backup=store.get_schedule_backup,
+        latest_backup=store.latest_schedule_backup,
+        mark_backup_restored=store.mark_schedule_backup_restored,
+        placeholder_schedule=planner_module.placeholder_schedule,
+        is_placeholder_schedule=planner_module.is_placeholder_schedule,
+        schedules_match=planner_module.schedules_match,
+        task_from_public=_task_object,
+        start_planner=planner.start,
+        log_event=_log_event,
+    )
+
+
 async def _transition_control_mode(
     target_mode: str,
     *,
@@ -2406,171 +2245,21 @@ async def _transition_control_mode(
     replacement_tasks: Optional[list[TaskModel]] = None,
 ) -> dict:
     """Atomically change calendar ownership and only then persist the mode."""
-    cfg = {**PLANNER_DEFAULT_CONFIG, **planner_load_config()}
-    current_mode = "smart" if cfg.get("enabled") else "classic"
-    target_smart = target_mode == "smart"
-
-    if target_mode == current_mode:
-        try:
-            actual = await _read_schedule_tasks()
-        except Exception as exc:
-            raise CalendarTransitionError("verify", exc, backup_id) from exc
-        placeholder = planner_module.is_placeholder_schedule(actual)
-        if target_smart and not placeholder:
-            raise CalendarTransitionError(
-                "verify",
-                "Smart mode is enabled but the firmware calendar is not the placeholder",
-                backup_id,
-            )
-        if target_smart:
-            await _apply_planner_enabled(True)
-        else:
-            await _apply_planner_enabled(False)
-        return {
-            "status": "ok",
-            "mode": target_mode,
-            "verified": True,
-            "backup_id": backup_id,
-            "placeholder": placeholder,
-            "steps": [],
-        }
-
-    if target_smart:
-        backup = None
-        try:
-            backup = await _create_schedule_backup("smart_transition")
-        except Exception as exc:
-            raise CalendarTransitionError("backup", exc) from exc
-        backup_id = backup["backup_id"]
-
-        try:
-            await _stop_planner_for_calendar_transition()
-        except Exception as exc:
-            raise CalendarTransitionError("stop", exc, backup_id) from exc
-
-        expected = planner_module.placeholder_schedule()
-        try:
-            await _mower.set_schedule(expected)
-        except Exception as exc:
-            raise CalendarTransitionError("write", exc, backup_id) from exc
-
-        try:
-            actual = await _read_schedule_tasks()
-            if not planner_module.schedules_match(actual, expected):
-                raise RuntimeError("Firmware calendar did not match the placeholder")
-        except Exception as exc:
-            raise CalendarTransitionError("verify", exc, backup_id) from exc
-
-        cfg["enabled"] = True
-        planner_save_config(cfg)
-        planner.start()
-        _log_event(
-            "control_mode",
-            f"Smart mode enabled and placeholder verified (backup {backup_id})",
-            source="planner",
-        )
-        return {
-            "status": "ok",
-            "mode": "smart",
-            "verified": True,
-            "backup_id": backup_id,
-            "placeholder": True,
-            "steps": ["backup", "stop", "write", "verify"],
-        }
-
-    backup = None
-    expected: list[TaskInformation]
-    if restore_calendar:
-        selected_id = backup_id
-        if selected_id:
-            backup = await asyncio.to_thread(store.get_schedule_backup, selected_id)
-        else:
-            backup = await asyncio.to_thread(store.latest_schedule_backup)
-        if backup is None:
-            raise CalendarTransitionError(
-                "backup",
-                "No recoverable calendar backup is available",
-            )
-        backup_id = backup["backup_id"]
-        expected = [_task_object(task) for task in backup["tasks"]]
-    elif replacement_tasks is not None:
-        expected = [
-            TaskInformation(
-                next_start_time=task.start_seconds,
-                duration_in_seconds=task.duration_seconds,
-                on_monday=task.monday,
-                on_tuesday=task.tuesday,
-                on_wednesday=task.wednesday,
-                on_thursday=task.thursday,
-                on_friday=task.friday,
-                on_saturday=task.saturday,
-                on_sunday=task.sunday,
-            )
-            for task in replacement_tasks
-        ]
-    else:
-        try:
-            expected = await _read_schedule_tasks()
-        except Exception as exc:
-            raise CalendarTransitionError("backup", exc, backup_id) from exc
-
-    try:
-        await _stop_planner_for_calendar_transition()
-    except Exception as exc:
-        await _apply_planner_enabled(True)
-        raise CalendarTransitionError("stop", exc, backup_id) from exc
-
-    try:
-        if restore_calendar or replacement_tasks is not None:
-            await _mower.set_schedule(expected)
-    except Exception as exc:
-        await _apply_planner_enabled(True)
-        raise CalendarTransitionError("write", exc, backup_id) from exc
-
-    try:
-        actual = await _read_schedule_tasks()
-        if not planner_module.schedules_match(actual, expected):
-            raise RuntimeError("Firmware calendar verification failed")
-    except Exception as exc:
-        await _apply_planner_enabled(True)
-        raise CalendarTransitionError("verify", exc, backup_id) from exc
-
-    if backup is not None:
-        await asyncio.to_thread(store.mark_schedule_backup_restored, backup["backup_id"])
-    cfg["enabled"] = False
-    planner_save_config(cfg)
-    _log_event(
-        "control_mode",
-        "Classic mode enabled and firmware calendar verified",
-        source="planner",
+    public_tasks = (
+        [task.model_dump() for task in replacement_tasks]
+        if replacement_tasks is not None
+        else None
     )
-    return {
-        "status": "ok",
-        "mode": "classic",
-        "verified": True,
-        "backup_id": backup_id,
-        "placeholder": planner_module.is_placeholder_schedule(actual),
-        "steps": ["stop", "write", "verify"],
-    }
+    return await _schedule_transition_service().transition(
+        target_mode,
+        restore_calendar=restore_calendar,
+        backup_id=backup_id,
+        replacement_tasks=public_tasks,
+    )
 
 
 @app.post("/api/planner/mode")
 async def switch_control_mode(req: ControlModeRequest):
-    if req.target_mode == "smart" and (req.tasks is not None or req.backup_id):
-        raise HTTPException(
-            422,
-            "Smart mode uses an automatic calendar backup, not replacement tasks",
-        )
-    if req.target_mode == "classic" and req.restore_calendar and req.tasks is not None:
-        raise HTTPException(
-            422,
-            "Choose either a saved backup or replacement tasks, not both",
-        )
-    if req.target_mode == "classic" and not req.restore_calendar and req.backup_id:
-        raise HTTPException(
-            422,
-            "A backup id requires restore_calendar=true",
-        )
     try:
         return await _transition_control_mode(
             req.target_mode,
@@ -2695,22 +2384,6 @@ def _require_connection() -> None:
         raise HTTPException(400, "Not connected to any mower")
 
 
-def _seconds_to_hhmm(seconds: int) -> str:
-    h = (seconds // 3600) % 24
-    m = (seconds % 3600) // 60
-    return f"{h:02d}:{m:02d}"
-
-
-def _seconds_to_duration_str(seconds: int) -> str:
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    if h and m:
-        return f"{h}h {m:02d}m"
-    if h:
-        return f"{h}h"
-    return f"{m}m"
-
-
 def _state_description(state: Optional[MowerState]) -> str:
     if state is None:
         return "Unknown"
@@ -2744,51 +2417,6 @@ def _activity_description(activity: Optional[MowerActivity]) -> str:
 
 
 # ─── Planner API ─────────────────────────────────────────────────────────────
-
-class WindowModel(BaseModel):
-    day: int           # 0=Monday … 6=Sunday
-    start_hour: int    # 0–23
-    end_hour: int      # 1–24
-
-
-_MONTH_DAY_PATTERN = r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
-
-
-class PlannerConfigRequest(BaseModel):
-    enabled: bool = False
-    location_lat: float = 52.52
-    location_lon: float = 13.40
-    location_name: str = ""
-    available_windows: list[WindowModel] = []
-    target_hours_per_day: float = 2.0
-    min_duration_minutes: int = 30
-    max_duration_minutes: int = 180
-    mowing_interval_days: int = 2
-    replan_interval_hours: float = 6.0
-    replan_time: str = ""  # HH:MM daily fixed time, empty = interval only
-    max_wind_speed_ms: float = 10.0
-    max_rain_mm_h: float = 0.5
-    min_temp_celsius: float = 5.0
-    rain_delay_minutes: int = 0
-    watchdog_enabled: bool = False
-    watchdog_interval_minutes: int = 5
-    watchdog_dry_delay_minutes: int = 0
-    hedgehog_protection: bool = False
-    heat_stress_protection: bool = False
-    heat_stress_temp_celsius: float = 28.0
-    heat_stress_no_mow_start_hour: int = 11
-    heat_stress_no_mow_end_hour: int = 17
-    heat_stress_interval_days: int = 2
-    dew_avoidance_enabled: bool = False
-    dew_avoidance_auto: bool = True
-    dew_avoidance_hours_after_sunrise: float = 2.0
-    adaptive_enabled: bool = False
-    adaptive_session_hours: float = 3.0
-    adaptive_peak_interval_days: int = 2
-    adaptive_soil_capacity_mm: float = 40.0
-    winter_earliest_md: str = Field("10-01", pattern=_MONTH_DAY_PATTERN)
-    winter_exit_earliest_md: str = Field("03-01", pattern=_MONTH_DAY_PATTERN)
-
 
 @app.get("/api/planner/config")
 async def get_planner_config():
@@ -3066,30 +2694,6 @@ async def geocode(city: str):
 _GPS_TRACK_MAX = 2000          # cap on points returned to the live map
 
 
-_GPS_MIN_TS = 1_577_836_800     # 2020-01-01; rejects a GNSS module that has no date yet
-_GPS_MAX_TS_AHEAD_S = 3600      # tolerated clock skew into the future
-_GPS_BATCH_MAX = 500
-
-
-class GpsUpdate(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lon: float = Field(ge=-180, le=180)
-    accuracy_m: Optional[float] = Field(default=None, ge=0)
-    ts: Optional[int] = None   # epoch seconds; defaults to server time
-    mowing: Optional[bool] = None  # None = infer from the mower sample at ts
-
-    @field_validator("ts")
-    @classmethod
-    def _ts_plausible(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and not _GPS_MIN_TS <= v <= time.time() + _GPS_MAX_TS_AHEAD_S:
-            raise ValueError("ts is not a plausible epoch time")
-        return v
-
-
-class GpsBatch(BaseModel):
-    fixes: list[GpsUpdate] = Field(min_length=1, max_length=_GPS_BATCH_MAX)
-
-
 def _resolve_session(session: str) -> Optional[int]:
     """
     Map the ``session`` query parameter to a session id.
@@ -3190,79 +2794,6 @@ async def gps_clear_track(session: str = "all"):
 
 
 # ─── Session history API ──────────────────────────────────────────────────────
-
-def _iso(ts: Optional[int]) -> Optional[str]:
-    if ts is None:
-        return None
-    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
-
-
-def _session_summary(r: dict) -> dict:
-    """Serialize one session from its observed segment timeline when available."""
-    started, ended = r["started_ts"], r["ended_ts"]
-    raw_segments = r.get("segments") or []
-    totals = {"mowing_s": 0, "charging_s": 0, "searching_s": 0}
-    for segment in raw_segments:
-        totals[f"{segment['kind']}_s"] += int(segment["end_ts"] - segment["start_ts"])
-
-    if raw_segments:
-        mowing_s = totals["mowing_s"]
-        charging_s: Optional[int] = totals["charging_s"]
-        searching_s: Optional[int] = totals["searching_s"]
-        elapsed_s: Optional[int] = sum(totals.values())
-    else:
-        mowing_s = int(r["mow_sec"])
-        charging_s = int(r["charge_sec"])
-        searching_s = int(r["search_sec"])
-        elapsed_s = None
-
-    if r["source"] == "gps":
-        charging_s = None
-        searching_s = None
-
-    if r["source"] in {"legacy", "import"}:
-        record_state = "imported"
-    elif ended is None:
-        record_state = "live"
-    elif raw_segments and r["source"] == "sampler":
-        record_state = "complete"
-    else:
-        record_state = "incomplete"
-
-    segments = [
-        {
-            "kind": segment["kind"],
-            "start": _iso(segment["start_ts"]),
-            "end": _iso(segment["end_ts"]),
-            "source": segment["source"],
-        }
-        for segment in raw_segments
-    ]
-    return {
-        "id": r["id"],
-        "started": _iso(started),
-        "ended": _iso(ended),
-        "date": r["local_date"],
-        "mowing_s": mowing_s,
-        "charging_s": charging_s,
-        "searching_s": searching_s,
-        "elapsed_s": elapsed_s,
-        "elapsed_min": round(elapsed_s / 60) if elapsed_s is not None else None,
-        "mow_min": round(mowing_s / 60),
-        "charge_min": round(charging_s / 60) if charging_s is not None else None,
-        "search_min": round(searching_s / 60) if searching_s is not None else None,
-        "segments": segments,
-        "record_state": record_state,
-        "battery_start": r["battery_start"],
-        "battery_end": r["battery_end"],
-        "battery_min": r["battery_min"],
-        "covered_m2": r["covered_m2"],
-        "fix_count": r.get("fix_count", 0),
-        "end_reason": r["end_reason"],
-        "source": r["source"],
-        "active": ended is None,
-    }
-
 
 @app.get("/api/sessions")
 async def list_sessions(limit: int = 50, with_coverage: bool = False):

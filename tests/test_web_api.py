@@ -1168,6 +1168,16 @@ class TestSchedule:
         r = connected_client.post("/api/schedule", json={"tasks": []})
         assert r.status_code == 409
 
+    def test_disconnected_transition_reports_backup_failure(self, client):
+        response = client.post("/api/planner/mode", json={"target_mode": "smart"})
+        assert response.status_code == 409
+        assert response.json()["detail"] == {
+            "failed_step": "backup",
+            "recoverable": True,
+            "backup_id": None,
+            "error": "Not connected to any mower",
+        }
+
     def test_set_schedule_classic(self, connected_client, web):
         _mock_schedule(web, [])
         payload = {
@@ -1213,6 +1223,63 @@ class TestSchedule:
         body = connected_client.get("/api/schedule").json()
         assert body["task_count"] == 0
         assert body["tasks"] == []
+
+
+class TestRequestValidation:
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"start_seconds": -1, "duration_seconds": 60, "monday": True},
+            {"start_seconds": 60, "duration_seconds": 0, "monday": True},
+            {"start_seconds": 60, "duration_seconds": 60},
+        ],
+    )
+    def test_invalid_schedule_task_is_rejected_before_ble(
+        self, connected_client, web, task
+    ):
+        response = connected_client.post("/api/schedule", json={"tasks": [task]})
+        assert response.status_code == 422
+        assert isinstance(response.json()["detail"], list)
+        web._mower.set_schedule.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "windows",
+        [
+            [{"day": 0, "start_hour": 12, "end_hour": 10}],
+            [
+                {"day": 0, "start_hour": 8, "end_hour": 12},
+                {"day": 0, "start_hour": 10, "end_hour": 14},
+            ],
+        ],
+    )
+    def test_invalid_planner_windows_are_rejected_before_save(
+        self, client, windows, monkeypatch, web
+    ):
+        save_calls = []
+        monkeypatch.setattr(web, "planner_save_config", save_calls.append)
+        response = client.post(
+            "/api/planner/config", json={"available_windows": windows}
+        )
+        assert response.status_code == 422
+        assert isinstance(response.json()["detail"], list)
+        assert save_calls == []
+
+    def test_invalid_duration_relationship_is_rejected_before_save(
+        self, client, monkeypatch, web
+    ):
+        save_calls = []
+        monkeypatch.setattr(web, "planner_save_config", save_calls.append)
+        response = client.post(
+            "/api/planner/config",
+            json={"min_duration_minutes": 180, "max_duration_minutes": 60},
+        )
+        assert response.status_code == 422
+        assert save_calls == []
+
+    def test_blank_connection_address_is_structured_validation_error(self, client):
+        response = client.post("/api/connect", json={"address": "   "})
+        assert response.status_code == 422
+        assert isinstance(response.json()["detail"], list)
 
 
 # ─── Statistics ───────────────────────────────────────────────────────────────
