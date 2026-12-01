@@ -602,6 +602,58 @@ function guiPlanningSummary() {
   return `<div class="plan-summary"><div><strong>${count} upcoming session${count === 1 ? '' : 's'} · ${guiDuration(GUI.planner?.summary?.cutting_s)} of mowing</strong><small>${next ? `Next: ${guiDate(next)}, ${guiClock(next)}. ` : ''}Calculated ${guiClock(GUI.planner?.calculated_at)} · ${guiEscape(GUI.planner?.timezone || 'local time')}.</small></div></div>`;
 }
 
+function guiPlanningReason(day) {
+  return String(day.reason || '').replace(/\s*\[(?:cycle-aware|growth)[^\]]*\]/g, '').trim();
+}
+
+function guiPlanningEvidence(day) {
+  const detail = day.detail || {};
+  const evidence = [];
+  const has = key => detail[key] !== null && detail[key] !== undefined;
+  const duration = (seconds, label) => {
+    if (has(seconds)) evidence.push(`${label} ${guiDuration(detail[seconds])}`);
+  };
+
+  if (has('temp_c') && has('min_temp_c')) {
+    evidence.push(`Temperature ${Number(detail.temp_c).toFixed(1)}°C · minimum ${Number(detail.min_temp_c).toFixed(1)}°C`);
+  }
+  if (has('rain_mm') && has('max_rain_mm_h')) {
+    evidence.push(`Rain ${Number(detail.rain_mm).toFixed(1)} mm/h · limit ${Number(detail.max_rain_mm_h).toFixed(1)} mm/h`);
+  }
+  if (has('wind_ms') && has('max_wind_ms')) {
+    evidence.push(`Wind ${Number(detail.wind_ms).toFixed(1)} m/s · limit ${Number(detail.max_wind_ms).toFixed(1)} m/s`);
+  }
+  if (has('available_windows')) evidence.push('No mowing windows configured');
+  if (has('session_count') && Number(detail.session_count) > 0) {
+    evidence.push(`${detail.session_count} session${Number(detail.session_count) === 1 ? '' : 's'}`);
+  }
+  duration('scheduled_mowing_s', 'Cutting');
+  duration('scheduled_window_s', 'Total window');
+  duration('target_s', 'Target');
+  duration('mowed_s', 'Mowed');
+  duration('backlog_s', 'Mowing owed');
+  duration('trigger_s', 'Start from');
+  duration('available_s', 'Usable daylight');
+  duration('window_s', 'Window');
+  duration('session_s', 'Usable session');
+  duration('min_session_s', 'Minimum');
+  if (!has('scheduled_window_s')) duration('target_window_s', 'Needed window');
+  if (has('growth_index')) evidence.push(`Growth index ${Number(detail.growth_index).toFixed(2)}`);
+  if (has('min_interval_days')) evidence.push(`Minimum interval ${detail.min_interval_days} days`);
+  if (has('last_mow_date')) evidence.push(`Last cut ${guiDate(detail.last_mow_date)}`);
+  if (detail.heat_stress === true) evidence.push('Extended by heat protection');
+  if (has('window_start') && has('window_end')) evidence.push(`Window ${detail.window_start}–${detail.window_end}`);
+  if (has('ended_at')) evidence.push(`Ended ${guiClock(detail.ended_at)}`);
+  if (has('sunrise')) evidence.push(`Sunrise ${guiClock(detail.sunrise)}`);
+  if (has('sunset')) evidence.push(`Sunset ${guiClock(detail.sunset)}`);
+  if (has('dew_clear_at')) evidence.push(`Grass dry ${guiClock(detail.dew_clear_at)}`);
+  if (has('temp_max_c') && has('threshold_c')) {
+    evidence.push(`Maximum ${Number(detail.temp_max_c).toFixed(1)}°C · limit ${Number(detail.threshold_c).toFixed(1)}°C`);
+  }
+  if (has('no_mow_start') && has('no_mow_end')) evidence.push(`No-mow period ${detail.no_mow_start}–${detail.no_mow_end}`);
+  return evidence.join(' · ');
+}
+
 function guiPlanningWeek() {
   const days = GUI.planner?.days || [];
   const cards = days.map(day => {
@@ -617,8 +669,8 @@ function guiPlanningWeek() {
   }).join('');
   const table = days.map(day => {
     const decision = guiDecision(day);
-    const measured = Object.entries(day.detail || {}).map(([key, value]) => `${key.replaceAll('_', ' ')} ${guiEscape(value)}`).join(' · ');
-    return `<tr><td>${guiEscape(guiDate(day.date))}</td><td><span class="tag ${decision.className}">${decision.label}</span></td><td>${guiEscape(day.reason || '')}${measured ? `<small class="muted">${measured}</small>` : ''}</td></tr>`;
+    const evidence = guiPlanningEvidence(day);
+    return `<tr><td>${guiEscape(guiDate(day.date))}</td><td><span class="tag ${decision.className}">${decision.label}</span></td><td>${guiEscape(guiPlanningReason(day))}${evidence ? `<small class="plan-evidence">${guiEscape(evidence)}</small>` : ''}</td></tr>`;
   }).join('');
   if (!days.length) {
     return `<div class="empty"><h2>No plan is available</h2><p>${guiIsSmart() ? 'Run the planner after completing the location and window setup.' : 'Switch to Smart mode to calculate weather-aware sessions.'}</p>${guiIsSmart() ? '<button class="button primary" data-action="recalculate">Calculate plan</button>' : '<button class="button primary" data-action="mode-switch">Enable Smart mode</button>'}</div>`;

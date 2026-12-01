@@ -232,6 +232,7 @@ button.row:hover, a.row:hover { background: #f4f8f5; }
 .plan-summary.warn { border-color: #c89a1a; background: #fff6dc; }
 .plan-summary.bad { border-color: var(--red); background: #fdeceb; }
 .plan-summary.info { border-color: var(--blue); background: #e8f0f7; }
+.plan-summary small { display: block; margin-top: 2px; line-height: 1.5; }
 .week-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); overflow: hidden; margin-bottom: 22px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
 .week-day { border-right: 1px solid var(--line); }
 .week-day:last-child { border: 0; }
@@ -264,6 +265,7 @@ button.row:hover, a.row:hover { background: #f4f8f5; }
 .sched-table { min-width: 560px; }
 .sched-table th, .sched-table td, .decision-table th, .decision-table td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; }
 .decision-table th { color: var(--muted); font-size: 13px; }
+.plan-evidence { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .days { display: flex; gap: 4px; min-width: 276px; }
 .days .button { min-width: 36px; padding: 0 8px; }
 .days .active-day { border-color: var(--green); background: var(--green); color: #fff; }

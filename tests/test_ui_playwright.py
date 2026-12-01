@@ -572,6 +572,52 @@ class TestPlanning:
         planning.get_by_text("no suitable sessions", exact=False).wait_for(timeout=5000)
         assert "2 upcoming sessions" not in planning.inner_text()
 
+    @pytest.mark.parametrize("width", [390, 1280])
+    def test_planning_evidence_is_human_readable_and_spaced(
+        self, page, live_server, width
+    ):
+        page.set_viewport_size({"width": width, "height": 900})
+        plan = {
+            **PLANNER_STATUS,
+            "days": [{
+                "date": "2026-11-19",
+                "decision": "session",
+                "reason": "Good — clear sky [cycle-aware: 120m mowing target → 3h 00m window]",
+                "detail": {
+                    "session_count": 1,
+                    "target_s": 7200,
+                    "target_window_s": 10800,
+                    "scheduled_window_s": 10800,
+                    "scheduled_mowing_s": 6833,
+                    "growth_index": 0.42,
+                },
+                "sessions": PLANNER_STATUS["days"][1]["sessions"],
+            }],
+        }
+        _open_gui(page, live_server, "planning", planner=plan)
+        planning = _visible_section(page, "planning")
+        evidence = planning.locator(".plan-evidence")
+
+        evidence.get_by_text("Cutting 1 h 54 m", exact=False).wait_for(timeout=5000)
+        evidence.get_by_text("Total window 3 h", exact=False).wait_for(timeout=5000)
+        text = planning.inner_text()
+        assert "scheduled_window_s" not in text
+        assert "target_window_s" not in text
+        assert "cycle-aware" not in text
+        assert planning.locator(".plan-summary small").evaluate(
+            "element => getComputedStyle(element).display"
+        ) == "block"
+        assert evidence.evaluate(
+            "element => getComputedStyle(element).display"
+        ) == "block"
+        dimensions = page.evaluate(
+            """() => ({
+                scroll: document.documentElement.scrollWidth,
+                client: document.documentElement.clientWidth
+            })"""
+        )
+        assert dimensions["scroll"] <= dimensions["client"] + 1
+
     def test_adaptive_growth_replaces_the_daily_target(self, page, live_server):
         _open_gui(page, live_server)
         overview = _visible_section(page, "overview")
