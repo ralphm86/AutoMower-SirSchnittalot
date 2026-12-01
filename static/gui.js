@@ -739,13 +739,24 @@ function guiRenderPlanning() {
 
 function guiOpenDialog(html) {
   const dialog = document.getElementById('dlg');
+  if (!dialog.open) GUI.dialogReturnFocus = document.activeElement;
   document.getElementById('dlg-body').innerHTML = html;
   if (!dialog.open) dialog.showModal();
+  requestAnimationFrame(() => dialog.querySelector('button, [href], input, select, textarea, [tabindex="0"]')?.focus());
 }
 
 function guiCloseDialog() {
   const dialog = document.getElementById('dlg');
-  if (dialog?.open) dialog.close();
+  if (!dialog?.open) return;
+  const returnTarget = GUI.dialogReturnFocus;
+  dialog.close();
+  GUI.dialogReturnFocus = null;
+  requestAnimationFrame(() => {
+    const target = returnTarget?.isConnected
+      ? returnTarget
+      : document.getElementById(`h-${guiRoute().view}`);
+    target?.focus({ preventScroll: true });
+  });
 }
 
 function guiOpenModeDialog() {
@@ -759,8 +770,8 @@ async function guiConfirmModeSwitch() {
   const config = { ...(GUI.savedConfig || GUI.config || {}), enabled: !guiIsSmart() };
   try {
     const result = await guiApi('/api/planner/config', { method: 'POST', body: config });
-    guiCloseDialog();
     await guiLoadState();
+    guiCloseDialog();
     guiToast(result.transition?.mode === 'classic' ? 'Classic calendar verified.' : 'Smart mode enabled and verified.');
   } catch (error) {
     const detail = error.payload?.detail || error.payload || {};
@@ -1259,8 +1270,8 @@ async function guiHandleAction(action, element = null) {
       action.endsWith('enter') ? '/api/winter/start' : '/api/winter/end',
       { method: 'POST' }
     );
-    guiCloseDialog();
     await guiLoadState();
+    guiCloseDialog();
     return;
   }
   if (action === 'snow-toggle') {
@@ -1284,8 +1295,8 @@ async function guiHandleAction(action, element = null) {
         method: 'POST', body: { backup_id: backupId },
       });
       if (!result.verified) throw new Error('Calendar verification failed.');
-      guiCloseDialog();
       await guiLoadState();
+      guiCloseDialog();
       guiToast('Saved calendar restored and verified.');
     } catch (error) {
       guiToast(guiErrorDetail(error.payload || error), true);
@@ -1562,11 +1573,41 @@ document.addEventListener('keydown', event => {
   const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
     : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   event.preventDefault();
+  GUI.pendingTabFocus = tabs[nextIndex].id;
   tabs[nextIndex].focus();
   tabs[nextIndex].click();
 });
 
-window.addEventListener('hashchange', () => guiRenderRoute(true));
+document.getElementById('dlg')?.addEventListener('cancel', event => {
+  event.preventDefault();
+  guiCloseDialog();
+});
+
+document.getElementById('dlg')?.addEventListener('keydown', event => {
+  if (event.key !== 'Tab') return;
+  const dialog = event.currentTarget;
+  const focusable = [...dialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]')]
+    .filter(element => element.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable.at(-1);
+  if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+window.addEventListener('hashchange', () => {
+  const pendingTabFocus = GUI.pendingTabFocus;
+  GUI.pendingTabFocus = null;
+  guiRenderRoute(!pendingTabFocus);
+  if (pendingTabFocus) {
+    requestAnimationFrame(() => document.getElementById(pendingTabFocus)?.focus({ preventScroll: true }));
+  }
+});
 window.addEventListener('DOMContentLoaded', async () => {
   GUI.route = guiRoute();
   GUI.render(false);

@@ -42,7 +42,6 @@ from automower_ble.protocol import (
     TaskInformation,
 )
 from automower_ble.error_codes import ErrorCodes
-from automower_ble.models import MowerModels
 import planner as planner_module
 from planner import (
     PlannerAgent,
@@ -970,7 +969,6 @@ async def disconnect_mower():
     """Disconnect from the currently connected mower."""
     global _mower, _connected, _reconnect_enabled
     _require_connection()
-    addr = _mower.address
     await _mower.disconnect()
     _mower = None
     _connected = False

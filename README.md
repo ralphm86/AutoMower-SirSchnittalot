@@ -575,6 +575,8 @@ pytest tests/test_ui_playwright.py
 > `addopts` in `pyproject.toml`. Use `pytest` for everything else and
 > `pytest tests/test_ui_playwright.py` for the UI layer.
 
+The release gate commands, browser matrix, and accessibility checks are recorded in [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md). Physical mower evidence remains separate in [docs/HARDWARE_VERIFICATION.md](docs/HARDWARE_VERIFICATION.md).
+
 #### Regenerating the screenshots
 
 The pictures in `docs/images/` are produced by driving the real web app in a headless browser against synthetic weather, mow history and mower status — no hardware, network or personal configuration involved:

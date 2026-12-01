@@ -233,6 +233,7 @@ def _mock_app_api(
     schedule=None,
     watchdog=None,
     forecast=None,
+    config=None,
 ):
     winter = winter or {**WINTER_ENTER, "advice": None, "reason": ""}
     sessions = sessions or {"sessions": []}
@@ -255,7 +256,7 @@ def _mock_app_api(
         "**/api/connection": connection,
         "**/api/status": status,
         "**/api/planner/status": planner,
-        "**/api/planner/config": {"enabled": True, "adaptive_enabled": True},
+        "**/api/planner/config": config or {"enabled": True, "adaptive_enabled": True},
         "**/api/planner/forecast": forecast,
         "**/api/watchdog/status": watchdog,
         "**/api/capabilities": CAPABILITIES,
@@ -336,6 +337,9 @@ class TestShell:
         page.go_back()
         _visible_section(page, "planning")
         assert page.url.endswith("#planning")
+        page.go_forward()
+        _visible_section(page, "control")
+        assert page.url.endswith("#control")
 
     def test_default_route_is_overview(self, page, live_server):
         _open_gui(page, live_server, route="")
@@ -488,6 +492,38 @@ class TestCommands:
             timeout=5000
         )
 
+    @pytest.mark.parametrize("terminal_state", ["failed", "timed_out"])
+    def test_terminal_command_failure_explains_retry_and_dismiss(
+        self, page, live_server, terminal_state
+    ):
+        page.route(
+            "**/api/command/mow",
+            lambda route: route.fulfill(
+                status=202, json={"command_id": "c-terminal", "state": "sent"}
+            ),
+        )
+        _sequence_route(
+            page,
+            "**/api/commands/c-terminal",
+            [{
+                "command_id": "c-terminal",
+                "command": "mow",
+                "state": terminal_state,
+                "error": "Observation window expired",
+            }],
+        )
+        _open_gui(page, live_server, "control")
+        control = _visible_section(page, "control")
+        control.get_by_role("button", name="Start mowing", exact=True).click()
+
+        alert = control.get_by_role("alert")
+        alert.get_by_text("not completed", exact=False).wait_for(timeout=5000)
+        assert "Observation window expired" in alert.inner_text()
+        alert.get_by_role("button", name="Retry with the same settings").wait_for(
+            timeout=5000
+        )
+        alert.get_by_role("button", name="Dismiss").wait_for(timeout=5000)
+
     def test_skip_is_unavailable_without_an_active_session(self, page, live_server):
         parked = {
             **STATUS_MOWING,
@@ -545,6 +581,31 @@ class TestPlanning:
         )
         assert "Session due at" in overview.inner_text()
         assert "Daily target of" not in overview.inner_text()
+
+    def test_failed_plan_keeps_cached_evidence_and_forecast_error(self, page, live_server):
+        failed = {
+            **PLANNER_STATUS,
+            "state": "failed",
+            "source": "cached",
+            "age_s": 7200,
+        }
+        forecast = {
+            "daily": {},
+            "timezone": "Europe/Berlin",
+            "fetched_at": "2026-11-18T07:00:00+01:00",
+            "source": "cached",
+            "age_s": 7200,
+            "error": "Open-Meteo is unavailable",
+        }
+        _open_gui(page, live_server, "planning", planner=failed, forecast=forecast)
+        planning = _visible_section(page, "planning")
+
+        planning.get_by_text("Recalculation failed", exact=True).wait_for(timeout=5000)
+        planning.get_by_text("Why this plan?", exact=True).wait_for(timeout=5000)
+        planning.get_by_text("Weather is unavailable", exact=False).wait_for(
+            timeout=5000
+        )
+        assert "previous plan remains visible" in planning.inner_text()
 
     def test_smart_mode_locks_firmware_calendar_edits(self, page, live_server):
         _open_gui(page, live_server, "planning/calendar")
@@ -661,6 +722,58 @@ class TestWinterMode:
             timeout=5000
         )
 
+    def test_winter_dialog_traps_focus_supports_escape_and_restores_trigger(
+        self, page, live_server
+    ):
+        _open_gui(page, live_server, winter=WINTER_ENTER)
+        trigger = _visible_section(page, "overview").get_by_role(
+            "button", name="Review and enter winter mode", exact=False
+        )
+        trigger.focus()
+        page.keyboard.press("Enter")
+        dialog = page.get_by_role("dialog")
+        dialog.wait_for(state="visible", timeout=5000)
+
+        assert dialog.evaluate(
+            "element => element.contains(document.activeElement)"
+        )
+        for _ in range(5):
+            page.keyboard.press("Tab")
+            assert dialog.evaluate(
+                "element => element.contains(document.activeElement)"
+            )
+
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="hidden", timeout=5000)
+        assert trigger.evaluate("element => element === document.activeElement")
+
+    def test_confirmed_winter_mutation_restores_focus_after_refresh(
+        self, page, live_server
+    ):
+        active = {
+            **WINTER_ENTER,
+            "winter_mode": True,
+            "since": "2026-11-15",
+            "advice": None,
+        }
+        _open_gui(page, live_server, winter=WINTER_ENTER)
+        page.route("**/api/winter/start", lambda route: route.fulfill(json=active))
+        page.route("**/api/winter/advice", lambda route: route.fulfill(json=active))
+
+        overview = _visible_section(page, "overview")
+        overview.get_by_role(
+            "button", name="Review and enter winter mode", exact=False
+        ).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("button", name="Enter winter mode", exact=True).click()
+        dialog.wait_for(state="hidden", timeout=5000)
+        page.wait_for_function(
+            """() => document.getElementById('h-overview') === document.activeElement"""
+        )
+        overview.get_by_role("heading", name="Winter mode", exact=True).wait_for(
+            timeout=5000
+        )
+
     def test_active_winter_mode_is_global_and_truthful(self, page, live_server):
         active = {
             **WINTER_ENTER,
@@ -718,6 +831,306 @@ class TestSettings:
         assert address.input_value() == "AA:BB:CC:11:22:33"
         assert pin.input_value() == ""
         assert "1234" not in settings.inner_text()
+
+
+class TestReleaseMatrix:
+    @pytest.mark.parametrize("width", [360, 390, 768, 1280])
+    @pytest.mark.parametrize("control_mode", ["smart", "classic"])
+    @pytest.mark.parametrize(
+        ("scenario", "expected_heading", "expected_text"),
+        [
+            ("mowing", "Mowing", "Manual session"),
+            ("charging", "Charging between sessions", "Charging at the station"),
+            ("paused", "Paused in the garden", "Stopped where it is"),
+            ("parked", "Parked at home", "No session is running"),
+            ("error", "Needs attention", "Outside work area"),
+            ("weather_hold", "Parked at home", "Weather hold"),
+            ("winter", "Winter mode", "does not stop or store the mower"),
+            ("disconnected", "Connection lost", "Last known values"),
+        ],
+    )
+    def test_state_and_mode_matrix(
+        self,
+        page,
+        live_server,
+        width,
+        control_mode,
+        scenario,
+        expected_heading,
+        expected_text,
+    ):
+        smart = control_mode == "smart"
+        page.set_viewport_size({"width": width, "height": 900})
+        connection = dict(CONNECTED)
+        status = {
+            **STATUS_MOWING,
+            "control_mode": control_mode,
+            "daily_target": {
+                **STATUS_MOWING["daily_target"],
+                "mode": "adaptive" if smart else "fixed",
+                "growth": {
+                    **STATUS_MOWING["daily_target"]["growth"],
+                    "informational": not smart,
+                },
+            },
+        }
+        planner = dict(PLANNER_STATUS)
+        watchdog = {
+            "state": "monitoring",
+            "last_check": "2026-11-18T11:58:00+01:00",
+            "next_action_at": "2026-11-18T12:05:00+01:00",
+            "mode": control_mode,
+            "last_status": "Weather checks passed",
+        }
+        winter = {**WINTER_ENTER, "advice": None, "reason": ""}
+
+        if scenario == "charging":
+            status.update(activity="charging", charging=True, remaining_charging_min=12)
+        elif scenario == "paused":
+            status.update(
+                activity="paused",
+                session=None,
+                planner={"state": "ok", "inhibit": "paused_by_user"},
+            )
+        elif scenario == "parked":
+            status.update(
+                activity="parked",
+                session=None,
+                planner={"state": "ok", "inhibit": None},
+            )
+        elif scenario == "error":
+            status.update(
+                activity="error",
+                session=None,
+                error_code=12,
+                error_name="Outside work area",
+            )
+        elif scenario == "weather_hold":
+            status.update(
+                activity="parked",
+                session=None,
+                planner={"state": "ok", "inhibit": "weather_hold"},
+            )
+            watchdog.update(
+                state="weather_hold",
+                last_status="Heavy rain exceeds 0.5 mm/h",
+            )
+        elif scenario == "winter":
+            winter = {
+                **WINTER_ENTER,
+                "winter_mode": True,
+                "since": "2026-11-15",
+                "advice": None,
+                "reason": "",
+            }
+        elif scenario == "disconnected":
+            connection.update(
+                connected=False,
+                auto_reconnect=False,
+                reconnect_target=None,
+                address="AA:BB:CC:DD:EE:FF",
+            )
+            status.update(
+                connected=False,
+                source="cached",
+                age_s=300,
+            )
+
+        config = {
+            "enabled": smart,
+            "adaptive_enabled": smart,
+            "available_windows": [],
+        }
+        schedule = {
+            "owner": control_mode,
+            "placeholder": smart,
+            "task_count": 0 if smart else 1,
+            "tasks": [] if smart else [{
+                "start_time": "09:00",
+                "start_seconds": 32400,
+                "duration_seconds": 7200,
+                "duration_str": "2h",
+                "monday": True,
+                "tuesday": False,
+                "wednesday": False,
+                "thursday": False,
+                "friday": False,
+                "saturday": False,
+                "sunday": False,
+            }],
+        }
+        _open_gui(
+            page,
+            live_server,
+            connection=connection,
+            status=status,
+            planner=planner,
+            watchdog=watchdog,
+            winter=winter,
+            schedule=schedule,
+            config=config,
+        )
+        overview = _visible_section(page, "overview")
+        overview.get_by_role("heading", name=expected_heading, exact=True).wait_for(
+            timeout=5000
+        )
+        if scenario == "parked" and not smart:
+            expected_text = "The mower follows its firmware calendar."
+        assert expected_text in overview.inner_text()
+        chips = page.get_by_label("Global status")
+        chips.get_by_text(f"{'Smart' if smart else 'Classic'} mode", exact=True).wait_for(
+            timeout=5000
+        )
+        chips.get_by_text("DEMO", exact=False).wait_for(timeout=5000)
+
+        nav = _main_nav(page)
+        for _, route in GUI_SECTIONS:
+            nav.locator(f'a[data-view="{route}"]').click()
+            _visible_section(page, route)
+            dimensions = page.evaluate(
+                """() => ({
+                    scroll: document.documentElement.scrollWidth,
+                    client: document.documentElement.clientWidth
+                })"""
+            )
+            assert dimensions["scroll"] <= dimensions["client"] + 1
+
+
+class TestReleaseAccessibility:
+    def test_200_percent_desktop_zoom_reflows_all_sections(
+        self, browser, live_server
+    ):
+        context = browser.new_context(
+            viewport={"width": 640, "height": 450},
+            device_scale_factor=2,
+        )
+        zoomed_page = context.new_page()
+        try:
+            _open_gui(zoomed_page, live_server)
+            assert zoomed_page.evaluate("window.devicePixelRatio") == 2
+            nav = _main_nav(zoomed_page)
+            for _, route in GUI_SECTIONS:
+                nav.locator(f'a[data-view="{route}"]').click()
+                _visible_section(zoomed_page, route)
+                dimensions = zoomed_page.evaluate(
+                    """() => ({
+                        scroll: document.documentElement.scrollWidth,
+                        client: document.documentElement.clientWidth
+                    })"""
+                )
+                assert dimensions["scroll"] <= dimensions["client"] + 1
+        finally:
+            context.close()
+
+    @pytest.mark.parametrize("width", [390, 1280])
+    def test_primary_text_contrast_meets_wcag_aa(self, page, live_server, width):
+        page.set_viewport_size({"width": width, "height": 900})
+        _open_gui(page, live_server, winter=WINTER_ENTER)
+        _visible_section(page, "overview").get_by_role(
+            "heading", name="Your garden, at a glance.", exact=True
+        ).wait_for(timeout=5000)
+        page.get_by_label("Global status").get_by_text("DEMO", exact=False).wait_for(
+            timeout=5000
+        )
+        ratios = page.evaluate(
+            """() => {
+                const parse = value => value.match(/[\\d.]+/g).slice(0, 4).map(Number);
+                const luminance = rgb => {
+                    const channels = rgb.slice(0, 3).map(channel => {
+                        const value = channel / 255;
+                        return value <= 0.04045
+                            ? value / 12.92
+                            : Math.pow((value + 0.055) / 1.055, 2.4);
+                    });
+                    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+                };
+                const background = element => {
+                    let current = element;
+                    while (current) {
+                        const color = parse(getComputedStyle(current).backgroundColor);
+                        if (color.length < 4 || color[3] > 0) return color;
+                        current = current.parentElement;
+                    }
+                    return [255, 255, 255, 1];
+                };
+                return ['body', '.nav a[aria-current="page"]', '.button.primary', '.chip.demo', '.subtitle']
+                    .map(selector => {
+                        const element = document.querySelector(selector);
+                        if (!element) return { selector, ratio: 0, missing: true };
+                        const foreground = parse(getComputedStyle(element).color);
+                        const backdrop = background(element);
+                        const light = Math.max(luminance(foreground), luminance(backdrop));
+                        const dark = Math.min(luminance(foreground), luminance(backdrop));
+                        return { selector, ratio: (light + 0.05) / (dark + 0.05) };
+                    });
+            }"""
+        )
+        assert all(item["ratio"] >= 4.5 for item in ratios), ratios
+
+    def test_keyboard_only_command_submission_reaches_observed(
+        self, page, live_server
+    ):
+        submitted = []
+
+        def record(route):
+            submitted.append(route.request.post_data_json)
+            route.fulfill(
+                status=202,
+                json={"command_id": "c-keyboard", "state": "sent"},
+            )
+
+        page.route("**/api/command/mow", record)
+        _sequence_route(
+            page,
+            "**/api/commands/c-keyboard",
+            [{
+                "command_id": "c-keyboard",
+                "command": "mow",
+                "state": "observed",
+                "expected": {"activity": "mowing"},
+            }],
+        )
+        _open_gui(page, live_server)
+        control_link = _main_nav(page).get_by_role(
+            "link", name="Control", exact=True
+        )
+        control_link.focus()
+        page.keyboard.press("Enter")
+        control = _visible_section(page, "control")
+        duration = control.get_by_label("Duration (minutes)")
+        duration.focus()
+        page.keyboard.press("Control+A")
+        page.keyboard.type("60")
+        page.keyboard.press("Tab")
+        assert page.evaluate(
+            "document.activeElement?.getAttribute('data-action')"
+        ) == "mow"
+        page.keyboard.press("Enter")
+
+        control.get_by_role("region", name="Command status").get_by_text(
+            "Confirmed by the mower", exact=False
+        ).wait_for(timeout=5000)
+        assert submitted == [{"duration_hours": 1.0}]
+
+    def test_keyboard_navigation_selects_planning_tab(
+        self, page, live_server
+    ):
+        _open_gui(page, live_server, "planning/week")
+        selected = page.get_by_role("tab", name="Upcoming week", exact=True)
+        selected.focus()
+        page.keyboard.press("ArrowRight")
+
+        rules = page.get_by_role("tab", name="Rules & windows", exact=True)
+        page.wait_for_function(
+            """() => {
+                const tab = document.getElementById('tab-rules');
+                return tab?.getAttribute('aria-selected') === 'true'
+                    && document.activeElement === tab;
+            }"""
+        )
+        assert rules.get_attribute("aria-selected") == "true"
+        assert rules.evaluate("element => element === document.activeElement")
+        assert page.url.endswith("#planning/rules")
 
 
 @pytest.mark.parametrize("width", [360, 390, 768, 1280])

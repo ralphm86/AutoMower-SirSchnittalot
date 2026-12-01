@@ -189,9 +189,21 @@ def test_demo_scan_lists_fake_device(demo_web, client):
     }]
 
 
-def test_demo_connect_status_and_command(demo_web, client):
+def test_demo_connect_status_and_command(demo_web, client, monkeypatch):
+    scans = []
+
+    async def reject_real_scan(*args, **kwargs):
+        scans.append((args, kwargs))
+        raise AssertionError("demo mode attempted a real BLE scan")
+
+    monkeypatch.setattr(
+        demo_web.BleakScanner, "find_device_by_address", reject_real_scan
+    )
     r = client.post("/api/connect", json={"address": DEMO_ADDRESS, "channel_id": 1})
     assert r.status_code == 200
+    assert scans == []
+    assert demo_web._mower is demo_web._demo_mower
+    assert isinstance(demo_web._mower, DemoMower)
     assert client.get("/api/connection").json()["demo"] is True
 
     status = client.get("/api/status").json()
