@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/planner-overview.png" alt="Planner tab: planner status, lawn growth model, weather watchdog and planning log" width="900">
+  <img src="new_gui_concept/screenshots/overview-1280.png" alt="Sir Schnittalot Overview: mower status, next session, battery, and garden conditions" width="900">
 </p>
 
 **Sir Schnittalot** is an unofficial, reverse-engineered Husqvarna Automower BLE library with a full-featured local web interface. Instead of a fixed weekly calendar, a planning agent reads the weather forecast, estimates how fast the lawn is growing and tells the mower **when** and **how long** to mow — all without any cloud account (the only internet access is the free Open-Meteo weather API).
@@ -23,9 +23,9 @@ Details on the reverse-engineering process: https://www.alistair23.me/2024/01/06
 
 **Credit:** the BLE protocol and command library (`automower_ble/`) builds on the reverse-engineering work and the original [AutoMower-BLE](https://github.com/alistair23/AutoMower-BLE) library by [Alistair Francis (alistair23)](https://github.com/alistair23). See [Credits](#credits).
 
-> The screenshots in this README are generated from synthetic demo data (see [Regenerating the screenshots](#regenerating-the-screenshots)).
+> The screenshots in this README use synthetic demo data and illustrate the five-section production layout. The concept's demo-only state switcher is not included in the production GUI.
 
-**Contents:** [Highlights](#highlights) · [Web UI tour](#web-ui-tour) · [The Web Planner](#the-web-planner) · [Installation](#installation) · [Authentication](#authentication) · [Configuration](#configuration-files) · [CLI / library](#cli--library-usage) · [Architecture](#architecture) · [Developer notes](#developer-notes)
+**Contents:** [Highlights](#highlights) · [Web UI tour](#web-ui-tour) · [Planning and automation](#planning-and-automation) · [Installation](#installation) · [Authentication](#authentication) · [Configuration and data](#configuration-and-data) · [CLI / library](#cli--library-usage) · [Architecture](#architecture) · [Developer notes](#developer-notes)
 
 ---
 
@@ -36,7 +36,7 @@ Details on the reverse-engineering process: https://www.alistair23.me/2024/01/06
 - **Wildlife- and lawn-friendly** — hedgehog protection (daylight only), dew avoidance, and heat-stress protection (midday no-mow window).
 - **Cycle-aware sizing** — windows are inflated so the actual cutting time hits the target despite charging breaks.
 - **Planner executor + weather watchdog** — sessions are dispatched to the mower at the right time; if a thunderstorm or threshold breach shows up mid-session the mower is parked and resumed automatically (optionally after a drying delay, with a make-up session replanned if needed).
-- **Full manual control** — status, commands, schedule editor, statistics and message log in one Bootstrap 5 single-page UI, with Smart and Classic [control modes](#control-modes).
+- **Task-oriented local UI** — Overview, Control, Planning, Activity, and Settings keep routine status, commands, evidence, and setup in distinct places, with Smart and Classic [control modes](#control-modes).
 - **Robust BLE** — auto-reconnect, fragmented/duplicate notification handling, idle sleep, clock sync, flash wear protection.
 - **Runs anywhere** — a laptop for development, a Raspberry Pi Zero 2 W as a headless always-on server, optional password login.
 
@@ -44,54 +44,89 @@ Details on the reverse-engineering process: https://www.alistair23.me/2024/01/06
 
 ## Web UI tour
 
-The UI is a single page with seven tabs: **Connect**, **Status**, **Commands**, **Schedule**, **Statistics**, **Messages** and **Planner**. Each tab loads fresh data when opened (while connected).
+The production UI is organized around five everyday tasks instead of technical feature tabs: **Overview**, **Control**, **Planning**, **Activity**, and **Settings**. The desktop layout uses persistent side navigation; phone layouts use the same five destinations as bottom navigation. Direct links, reload, and browser Back/Forward preserve the current view.
 
-| Tab | What it does |
+| Section | Use it for |
 |---|---|
-| **Connect** | Scan for nearby Husqvarna devices, connect/pair (optional PIN), auto-reconnect toggle |
-| **Status** | Identity, state, activity, battery, errors, and (in Smart mode) the live session context |
-| **Commands** | Mow, pause, park, resume, cutting height, clock sync, … |
-| **Schedule** | Read, edit and push the firmware's weekly schedule (locked while the planner owns it) |
-| **Statistics** | Lifetime usage, blade usage and the [runtime estimator](#runtime-estimator) |
-| **Messages** | Mower message / error log |
-| **Planner** | Everything about automatic planning — settings, planning log, lawn growth, forecast, watchdog |
+| **Overview** | Current mower state, battery, active errors, data freshness, live session context, the next start, garden conditions, and a quick mowing action |
+| **Control** | Manual mowing, pause, resume, return home, timed parking, skip, clock sync, and command progress (`sent` → `accepted` → `observed`) |
+| **Planning** | Upcoming week and decision reasons, rules and mowing windows, weather evidence, and the firmware calendar |
+| **Activity** | Session timelines, battery/GPS evidence, mower messages, event history, lifetime statistics, and the runtime estimator |
+| **Settings** | Bluetooth scanning and pairing, auto-reconnect, garden location, season dates, and winter mode |
 
-### Status
+The `/` route opens this GUI. A temporary compatibility view of the previous interface remains available at `/legacy`; new workflows should use the five-section UI.
 
-<p align="center">
-  <img src="docs/images/status.png" alt="Status tab showing a mowing Automower 305 in Smart mode" width="800">
-</p>
-
-### Planner
-
-The Planner tab is the heart of the app. Settings are at the top; the live state is below.
-
-#### General settings and mowing windows
+### Overview
 
 <p align="center">
-  <img src="docs/images/planner-general.png" alt="Planner general settings and available mowing windows" width="800">
+  <img src="new_gui_concept/screenshots/overview-1280.png" alt="Overview: current mower state, next session, battery, and garden conditions" width="900">
 </p>
 
-- **Enable Auto-Planning** — switches the app between [Smart and Classic mode](#control-modes).
-- **Location** — type a city and press **Find** (Open-Meteo geocoding) or enter latitude/longitude directly. It drives the forecast and the sunrise/sunset times used for hedgehog protection and dew estimation.
-- **Auto-Replan Interval** — the planner reruns every *N* hours and/or at a fixed time of day, whichever comes first.
-- **Available Mowing Windows** — the times of day (per weekday) in which the mower may work; times are local and **+ Add** creates a new row. The planner only places sessions inside these windows, so they are the outer frame for everything else.
+Overview answers four questions immediately: **what is happening, why, what happens next, and what can I do now?** During a session it shows the current end time, remaining time, mowing duration, and elapsed duration including charging. When idle it shows the next planner session in Smart mode or the next firmware start in Classic mode. Cached or disconnected values remain explicitly labeled as last-known data.
 
-#### Mowing parameters, thresholds and protections
+Use the quick-start duration to begin an immediate session, or open **Control** for the consequences of each action. Active errors link directly to their details in **Activity**.
+
+### Control
+
+Control separates actions that otherwise sound similar:
+
+- **Pause** stops the mower in place.
+- **Return home / Park until resumed** sends it home and inhibits automatic planner starts until Resume.
+- **Timed parking** pauses starts for a validated 15–720 minute interval.
+- **Skip session** affects only the active Smart-mode session.
+- **Resume** clears the relevant inhibit or override and restores the current Smart session or the Classic firmware behavior.
+
+The description beside each action says whether restart is automatic or manual and whether future planner starts are paused. A successful HTTP response is not presented as physical completion: the UI keeps showing progress until the mower status confirms the command.
+
+### Planning
 
 <p align="center">
-  <img src="docs/images/planner-settings.png" alt="Planner settings: mowing parameters, adaptive mowing, weather thresholds, hedgehog, heat stress, dew and watchdog" width="800">
+  <img src="new_gui_concept/screenshots/planning-1280.png" alt="Planning: upcoming seven-day plan with measured reasons" width="900">
 </p>
 
-Below the settings, **Run Now** recomputes the plan and the panels show the result: the next session, the **Lawn Growth** model, the **Weather Watchdog**, a day-by-day **Planning Log** (with a toggle to the recorded **mow history**), and finally the hourly forecast the plan is based on — daylight, hedgehog hours and dew phases are greyed out.
+Planning has three views:
+
+- **Upcoming week** shows every day's session or the measured reason it has no session: cold, rain, rest interval, growth, no window, daylight, dew, or heat protection.
+- **Rules & windows** contains the mowing model, multiple whole-hour windows per weekday, weather limits, adaptive settings, protections, watchdog settings, and replanning time.
+- **Calendar** is the firmware weekly calendar. It is read-only in Smart mode; in Classic mode tasks can be added, edited, removed, saved, and verified.
+
+Use **Recalculate plan** to run the saved rules. If there are unsaved edits, the GUI asks whether to calculate with the saved values or to **Save & recalculate**. A successful calculation with zero sessions is shown as a valid result, not as an error.
 
 <p align="center">
-  <img src="docs/images/planner-forecast.png" alt="Last fetched hourly forecast with hedgehog and dew phases greyed out" width="800">
+  <img src="new_gui_concept/screenshots/rules-1280.png" alt="Rules and windows editor" width="900">
 </p>
+
+### Activity
+
+<p align="center">
+  <img src="new_gui_concept/screenshots/activity-1280.png" alt="Activity: session journal with cutting time and record states" width="900">
+</p>
+
+Activity separates historical evidence from current status:
+
+- **Sessions** list mowing, charging, searching, elapsed time, and whether a record is live, complete, incomplete, or imported. Open a record for its interval timeline, battery curve, ending reason, and available GPS track/coverage.
+- **Messages** distinguishes the active mower error from historical mower messages.
+- **Events** shows bounded command/planner/mower history when the backend supports it.
+- **Performance** retains lifetime counters, blade usage, efficiency metrics, and the [runtime estimator](#runtime-estimator).
+
+### Settings
+
+<p align="center">
+  <img src="new_gui_concept/screenshots/settings-1280.png" alt="Settings: mower connection, garden location, and seasonal care" width="900">
+</p>
+
+Settings owns setup that should not clutter daily use:
+
+1. Scan for nearby Bluetooth devices or enter the mower address manually, with optional channel and PIN.
+2. Connect, disconnect, and control auto-reconnect. A failed connection keeps the address but clears the PIN.
+3. Look up a city or enter coordinates directly; the resolved location drives forecasts, daylight, and timezone handling.
+4. Set the usual winter dates and confirm entry to or exit from winter mode. Use **Later** on the global advice banner to snooze a recommendation for seven days.
+
+The browser-local snow preference and reduced-motion handling only affect presentation. Winter mode itself is always a confirmed backend change.
 
 ---
 
-## The Web Planner
+## Planning and automation
 
 ### How it works
 
@@ -100,21 +135,21 @@ flowchart LR
     W[Open-Meteo<br/>forecast + 14 past days] --> G[Growth model<br/>temperature x soil water]
     W --> P
     G --> B[Mowing backlog]
-    H[mow_history.json<br/>actual mowing] --> B
+    H[automower.db<br/>observed mowing] --> B
     B --> P[Planner<br/>windows, thresholds,<br/>hedgehog, heat, dew]
-    P --> S[planned_sessions.json]
+    P --> S[Planned sessions<br/>and structured decisions]
     S --> E[Executor<br/>override commands]
     E --> M[(Automower)]
     D[Weather watchdog<br/>current conditions] -- park / resume --> M
 ```
 
-Each planner run (every *N* hours and/or at a fixed time of day, or on demand with **Run Now**) fetches the forecast, decides day by day whether and when to mow inside your configured time windows, writes the sessions to `planned_sessions.json` and the per-day decisions to `plan_log.json`. The executor then starts and stops the mower for each session.
+Each planner run (every *N* hours and/or at a fixed time of day, or on demand with **Recalculate plan**) fetches the forecast, decides day by day whether and when to mow inside your configured time windows, persists the sessions and measured decisions, and lets the executor start and stop the mower for each session. Open **Planning → Upcoming week** to inspect the result and the measurements behind it.
 
 ### Planning rules
 
 The planner respects:
 
-- per-day-of-week available **time windows** (Planner tab → *Available Mowing Windows*) and the target mowing hours
+- per-day-of-week available **time windows** (**Planning → Rules & windows**) and the target mowing hours
 - minimum **interval** between mowing days
 - per-session **min/max duration**
 - **rain, wind speed, temperature** and post-rain delay thresholds
@@ -133,7 +168,7 @@ The planner respects:
 
 ### Adaptive Mowing
 
-The mower cannot tell how well it covers the lawn, so a fixed "X hours every N days" is only a guess: it over-mows a dormant lawn in a drought and under-mows it when rain brings a growth burst. **Adaptive mowing** (Planner tab → *Mowing Parameters*) derives frequency and duration from an estimate of how much the grass has grown.
+The mower cannot tell how well it covers the lawn, so a fixed "X hours every N days" is only a guess: it over-mows a dormant lawn in a drought and under-mows it when rain brings a growth burst. **Adaptive mowing** (**Planning → Rules & windows → Mowing model**) derives frequency and duration from an estimate of how much the grass has grown.
 
 **Growth index.** For each day the planner computes a growth index from 0 (dormant) to 1 (peak growth) as `temperature factor × water factor`:
 
@@ -142,7 +177,7 @@ The mower cannot tell how well it covers the lawn, so a fixed "X hours every N d
 
 Weather inputs come from the same Open-Meteo request as the forecast (`past_days=14`, daily mean temperature, precipitation and ET₀); no extra API key is needed.
 
-**Mowing backlog.** Each day the backlog grows by `growth index × (session hours ÷ interval days)` and is reduced by the mowing actually recorded in `mow_history.json`. A day is mowed once the backlog reaches 75 % of a full session, and the session covers the backlog (cycle-aware window sizing still applies). The backlog is capped at two sessions. Once mowing has started on a day the planner keeps going until the backlog is nearly paid off, so a weather-interrupted session is resumed.
+**Mowing backlog.** Each day the backlog grows by `growth index × (session hours ÷ interval days)` and is reduced by the mowing actually recorded in `automower.db`. A day is mowed once the backlog reaches 75 % of a full session, and the session covers the backlog (cycle-aware window sizing still applies). The backlog is capped at two sessions. Once mowing has started on a day the planner keeps going until the backlog is nearly paid off, so a weather-interrupted session is resumed.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -151,60 +186,60 @@ Weather inputs come from the same Open-Meteo request as the forecast (`past_days
 | `adaptive_peak_interval_days` | 2 | Days between sessions at peak growth |
 | `adaptive_soil_capacity_mm` | 40 | Plant-available water the soil can hold |
 
-With the defaults the mower runs 3 h every 2 days at peak growth, about every 4 days at growth 0.5, and rarely during a drought. When adaptive mode is on, `target_hours_per_day`, `mowing_interval_days` and the heat-stress interval are ignored; windows, weather thresholds, dew, hedgehog and heat-stress no-mow zones still apply. Days skipped because the backlog is too small appear as **Growth** in the planning log.
+With the defaults the mower runs 3 h every 2 days at peak growth, about every 4 days at growth 0.5, and rarely during a drought. When adaptive mode is on, `target_hours_per_day`, `mowing_interval_days` and the heat-stress interval are ignored; windows, weather thresholds, dew, hedgehog and heat-stress no-mow zones still apply. Days skipped because the backlog is too small appear as **Lawn recovery** in Planning.
 
 > **Hint — heat-stress protection:** with adaptive mode on, only the midday no-mow window of heat-stress protection still applies; its reduced hot-day interval is ignored. Hot weather is instead handled by the growth index, which falls above 24 °C (mean temperature) and is 0 at 35 °C. Because the model uses the daily *mean* while heat stress triggers on the daily *maximum*, a day with a 30 °C maximum but a 22 °C mean still counts as full growth. If a no-mow window leaves no usable time, the backlog carries over to the next day.
 
-The **Lawn Growth** panel (see the screenshot above) shows the last 7 days and the forecast — growth index, soil water, rain, mowed minutes — and the current backlog. In the demo data a dry spell drains the soil and the growth index fades towards zero; the rain in the forecast brings it back. The panel is filled on every planner run even when adaptive mode is off, so you can compare it with the real state of your lawn before enabling it. Irrigation is not modelled.
+In **Planning → Upcoming week**, growth-related rest days explain the measured mowing owed and threshold instead of showing a generic “no session” row. Selecting a day exposes the structured values and forecast evidence used for that decision. When adaptive mowing is off, the configured daily target remains authoritative and growth is labeled informational; enabling adaptive mode replaces the target with the growth-based mowing owed. Irrigation is not modelled.
 
 ### Winter mode
 
 If the mower spends the winter in the cellar, the app would otherwise keep planning, polling the weather and waiting for a Bluetooth connection that never comes. **Winter mode** pauses all of that, and the app tells you when to switch it on and off. It never changes the mower's own schedule.
 
-**Advice.** Every 3 hours the app evaluates the growth model against the forecast (daily minimum temperature and snowfall are fetched in the same Open-Meteo request). A banner at the top of the page and the *Winter* badge in the navbar show the result; you confirm or postpone with **Later** (7 days). Entering and leaving winter mode are never automatic.
+**Advice.** Every 3 hours the app evaluates the growth model against the forecast (daily minimum temperature and snowfall are fetched in the same Open-Meteo request). A global banner and the **Winter mode** status chip show the result; you confirm or postpone with **Later** (7 days). Entering and leaving winter mode are never automatic.
 
 | Advice | Conditions (all must hold) |
 |---|---|
 | **Enter winter mode** | today is inside the season (default 1 Oct – 1 Mar); mean growth index of the last 7 and next 7 days below 0.1; at least 3 of the next 7 days with frost or snow; mowing still owed below 10 % of a session |
 | **End winter mode** | today is outside the season; mean growth index of the next 5 days above 0.3 and mean temperature above 8 °C; no frost in the next 5 days |
 
-The enter and exit thresholds differ on purpose so the advice cannot flip back and forth, and the season guard stops a mild spell in January from suggesting the end. The season dates are set in the Planner tab (*Winter Mode*; `winter_earliest_md`, `winter_exit_earliest_md`, both `MM-DD`). The banner also offers a short storage checklist (charge to about 50 %, clean, store dry and frost-free). The Planner tab has a button to start or end winter mode manually at any time.
+The enter and exit thresholds differ on purpose so the advice cannot flip back and forth, and the season guard stops a mild spell in January from suggesting the end. Set the season dates in **Settings → Seasonal care** (`winter_earliest_md` and `winter_exit_earliest_md`, both `MM-DD`). The same card lets you enter or leave winter mode manually at any time; the global advice banner remains visible in other sections until you decide.
 
-**While winter mode is on:** the page shows frosted corners and a light snowfall animation (switch the snow off under *Winter Mode* in the Planner tab; the choice is stored per browser and the animation is skipped when the OS asks for reduced motion). The planner and weather watchdog do nothing, planned sessions are cleared, auto-reconnect is paused and the status shows *Winter mode since …*. Mower commands from Home Assistant are rejected with a note in *Last HA command*. Ending winter mode restarts the planner if it was enabled and the reconnect loop resumes.
+Before entering, the dialog explains exactly what will pause. It does **not** stop the mower, send it to storage, or change its firmware calendar. While winter mode is active, the planner and weather watchdog are paused, planned sessions are cleared, auto-reconnect pauses, and Overview shows *Winter mode since …*. A light snowfall animation is optional per browser under **Settings → Seasonal care** and is suppressed when the operating system requests reduced motion. Mower commands from Home Assistant are rejected with a note in *Last HA command*. Leaving winter mode restarts the planner if it was enabled and resumes auto-reconnect; it does not promise a session until the planner and connection have successfully recalculated state.
 
 **API:** `GET /api/winter/advice`, `POST /api/winter/start`, `POST /api/winter/end`, `POST /api/winter/snooze`.
 
-### Planner executor, watchdog and mow history
+### Planner executor, watchdog and session history
 
 - **Executor** — dispatches the computed sessions to the mower at the right time via direct override commands, deducting already-completed mowing from the daily target.
-- **Weather watchdog** — polls *current* conditions every N minutes; parks the mower (HOME mode) if a thunderstorm or threshold breach is detected mid-session, and resumes automatically when conditions clear. An optional **drying delay** holds the resume for a configurable time after the weather clears so the lawn can dry; if that delay outlasts the interrupted session's window, the planner replans a make-up session (today if a window still allows it, otherwise the next valid day).
-- **Mow history** — records actual mowing time per day so the planner's interval logic and the adaptive backlog reflect reality even after missed or weather-cancelled sessions.
+- **Weather watchdog** — polls *current* conditions every N minutes and parks the mower in HOME mode if a thunderstorm or configured threshold breach is detected. After weather clears, an optional drying delay lets the lawn dry. In Smart mode the executor restores the remaining planned session; in Classic mode the mower returns to its firmware calendar and restarts only if that calendar has a window open, with no make-up session.
+- **Session history** — records observed mowing, charging, searching, GPS, and battery evidence in `automower.db`, so Activity and the planner's adaptive backlog use the same authoritative records.
 - **City geocoding** — resolve a city name to coordinates via Open-Meteo for the planner location.
 
 ### Control Modes
 
-The app behaves differently depending on whether the **planner** is enabled (toggle in the Planner tab).
+The app behaves differently depending on whether the **planner** owns the firmware calendar. Use the mode control at the top of **Planning** or open **Planning → Calendar**. Before Smart mode takes ownership, the app reads and stores a recoverable copy of the Classic calendar. Every transition is followed by a firmware read-back and is reported complete only after verification; failures name the step and keep recovery available.
 
 | | **Classic mode** (planner disabled) | **Smart mode** (planner enabled) |
 |---|---|---|
-| Schedule | Firmware weekly schedule, editable in the Schedule tab | Owned by the planner; the firmware holds a harmless placeholder task and the Schedule editor is locked |
+| Schedule | Firmware weekly schedule, editable under **Planning → Calendar** | Owned by the planner; the firmware holds a verified placeholder and calendar editing is locked |
 | Mowing | Mower follows its own weekly calendar | The planner's executor dispatches computed sessions via direct override commands |
-| Manual **Mow** | Raw `SetOverrideMow` for the chosen duration | Clears any user-park, installs a synthetic session so the executor parks at the right time, then resumes planned sessions |
-| **Pause / Park&nbsp;Home** | Raw firmware command | Also sets a *user inhibit* so the executor skips upcoming sessions until you **Resume** |
-| **Resume** | `ClearOverride` + AUTO + start | Clears the inhibit and restores the active session window without cancelling the executor's override |
-| **Park** (skip session) | Park until next firmware start | Cancels the current session only; the next planned session runs normally |
+| Manual **Mow** | Raw `SetOverrideMow` for the chosen duration | Clears a user park, tracks a manual session, returns home at the chosen end, then permits the planner to continue |
+| **Pause / Park home** | Raw firmware command | Also sets a *user inhibit* so the executor skips upcoming sessions until **Resume** |
+| **Resume** | Clears the firmware override and returns to AUTO/calendar behavior | Clears the inhibit and restores the active session window when still available |
+| **Skip session** | Park until the next firmware start | Cancels only the active planner session; the next planned session remains scheduled |
 
-In Smart mode the **Status** tab's **Session** field shows the live session context (e.g. "Mowing until 18:30 (45 min left)", "Charging until ~17:05 — mowing until 18:30", "Next: Fri 27 Jun at 09:00 (90 min)", or "Parked by user — next session will be skipped"). While a session is running it always reflects the *current* session — derived from the planner's tracked session, or, after a restart/reconnect, from the firmware override — rather than the next planned one.
+Overview's session side panel always prefers the current session over a future session. It shows examples such as “Mowing until 18:30”, “Charging until ~17:05 — mowing until 18:30”, or the next planned start when idle. The value is derived from the planner's tracked session, or after a restart/reconnect from the authoritative firmware override.
 
 ### Runtime Estimator
 
-The **Statistics** tab includes a runtime estimator that learns from observed battery samples:
+Open **Activity → Performance** for lifetime counters, blade usage, cutting/searching ratios, and the runtime estimator:
 
-- The sampler background task records battery level, activity, and charging state every 60 seconds while connected (`runtime_samples.json`, max 2,000 entries ≈ 33 h)
-- From completed mowing and charging segments it derives **discharge rate** (%/h), **charge rate** (%/h), and the **return-to-station battery threshold**
-- If insufficient sample data exists it falls back to lifetime averages from the mower's own statistics
-- The **Estimate** button projects mowing hours, charging hours, and number of charge stops for any planned session duration
-- Samples survive restarts; use the **🗑️** button to reset and start fresh
+- The sampler records battery level, activity, charging state, and observed session segments in `automower.db` while connected (the estimator retains up to about 33 hours of recent samples).
+- Completed mowing and charging segments produce a **discharge rate** (%/h), **charge rate** (%/h), and **return-to-station battery threshold**.
+- If there are too few samples, the server falls back to lifetime mower statistics and labels that data source. If neither source is sufficient, it says a projection is unavailable instead of manufacturing one.
+- Enter a session window from 15 to 720 minutes and press **Estimate**. The result reports projected cutting, charging, searching, and charge stops, and renders the exact server-generated interval timeline.
+- The projection is an estimate for a window; it is not the same as the cutting target, which excludes charging and searching time.
 
 ---
 
@@ -233,7 +268,15 @@ pip install -e .
 python web_app.py --host 127.0.0.1 --port 8080
 ```
 
-Open **http://127.0.0.1:8080** in your browser, go to **Connect** to pair the mower, then to **Planner** to set your location, time windows and thresholds.
+Open **http://127.0.0.1:8080** in your browser:
+
+1. Open **Settings** to scan for or enter the mower, choose the Bluetooth channel and optional PIN, and connect. Confirm auto-reconnect is enabled if you want the server to recover the link automatically.
+2. Still in **Settings**, set the garden location by city lookup or direct coordinates and save it. Seasonal dates and winter controls live in the same section.
+3. Open **Planning → Rules & windows**. Add at least one local mowing window, choose fixed or adaptive mowing, review weather/protection limits, and save.
+4. In **Planning**, switch to Smart mode when you want the planner to own starts. The transition preserves and verifies the existing firmware calendar before Smart mode becomes active; keep Classic mode if you prefer the mower's weekly calendar.
+5. Use **Overview** for day-to-day status and quick mowing, **Control** for deliberate actions, and **Activity** for sessions, messages, coverage, performance, and estimates.
+
+The older interface remains temporarily available at **http://127.0.0.1:8080/legacy** for rollback comparison; it is not the recommended workflow.
 
 > **Optional:** protect the UI with a password:
 > ```bash
@@ -303,12 +346,12 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable automower
-sudo systemctl start automower
+sudo systemctl enable schnittalot
+sudo systemctl start schnittalot
 
 # Check status / logs
-sudo systemctl status automower
-sudo journalctl -u automower -f
+sudo systemctl status schnittalot
+sudo journalctl -u schnittalot -f
 ```
 
 ### Web server options
@@ -338,15 +381,15 @@ python web_app.py [options]
 
 ### Demo mode
 
-`python web_app.py --demo` runs the full UI against a simulated Automower 450X, for presentations without a mower or Bluetooth adapter. The mower is already connected on start-up and responds like the real one: forced mowing, pause, park, weekly schedule edits, battery drain and recharge cycles, statistics, messages, and a GPS track for the live map. Planner, watchdog and the weekly-schedule start also act on it.
+`python web_app.py --demo` runs the full five-section UI against a simulated Automower 450X, for presentations without a mower or Bluetooth adapter. The mower is already connected on start-up and responds through the same server/API paths as real hardware: manual mowing, pause, park, resume, calendar edits, battery drain and recharge cycles, statistics, messages, sessions, and GPS coverage. Planner and watchdog code continue to operate on the simulated mower.
 
-Everything is stored in a temporary directory that is deleted on exit, so the real database and settings are never read or changed. Battery and charging are fast-forwarded (`--demo-speed`) so a full mow/charge cycle fits into a talk; positions, overrides and schedules run in real time. A `DEMO` badge is shown in the header. The simulated mower follows a Mon–Fri 09:00 and Sat 10:00 schedule, so start it manually with **Mow** if you demo outside those hours. The planner's weather forecast still needs internet access.
+Everything is stored in a temporary directory that is deleted on exit, so the real database and settings are never read or changed. Battery and charging are fast-forwarded (`--demo-speed`) so a full mow/charge cycle fits into a talk; positions, overrides and schedules run in real time. A persistent `DEMO · SIMULATED` badge appears in every section and phone layout. Start an immediate demo session from **Overview** or **Control** when the weekly schedule is not active. Forecast-backed demo features still require internet access for Open-Meteo unless the weather calls are replaced by test fixtures.
 
 ---
 
 ## Authentication
 
-The web UI can be protected with a single password. When enabled, all routes (except `/login` and `/static/*`) require a valid session cookie.
+The web UI can be protected with a single password. When enabled, all routes except `/login`, `/static/*`, and `/gui-assets/*` require a valid session cookie; browser assets remain public but application APIs and pages are protected.
 
 | Option | Description |
 |---|---|
@@ -411,11 +454,21 @@ Adjust the entity ids to your device name; confirm by switching *Winter mode* on
 - When BLE is idle-sleeping, HA keeps the last known values. A command from HA wakes the link and waits up to 75 s for the reconnect; on failure the reason shows in *Last HA command*.
 - If the app stops, all entities become unavailable (MQTT last-will).
 
-## Configuration Files
+## Configuration And Data
 
-All files are created automatically on first use and are reloaded at runtime without restart.
+The UI saves configuration through the server; normal use does not require editing these files by hand.
 
-**`reconnect_config.json`** — BLE connection target:
+| File | Contents | How it is changed |
+|---|---|---|
+| `planner_config.json` | Location, windows, mowing model, protections, watchdog, replanning, and season dates | **Settings → Garden location / Seasonal care** and **Planning → Rules & windows** |
+| `reconnect_config.json` | Saved BLE address, channel, optional PIN, and auto-reconnect flag | **Settings → Mower connection** |
+| `automower.db` | Authoritative session segments, samples, GPS fixes, events, commands, plans, coverage, and calendar backups | Written by the app; do not edit while it is running |
+| `planned_sessions.json` | Planner executor working copy of upcoming sessions | Written by the planner for runtime continuity |
+| `plan_log.json` | Human-readable per-day planning log retained for compatibility and diagnosis | Written by the planner |
+| `runtime_samples.json`, `mow_history.json` | Legacy input files read once during database migration when present | No longer the active stores; keep read-only backups if upgrading from an older version |
+
+A reconnect entry looks like this:
+
 ```json
 {
   "target": { "address": "D8:B6:73:40:07:37", "channel_id": 1197489078, "pin": null },
@@ -423,18 +476,7 @@ All files are created automatically on first use and are reloaded at runtime wit
 }
 ```
 
-**`planner_config.json`** — Planner & watchdog settings (edit via the Planner tab in the UI).
-
-### Runtime state files
-
-These are written automatically while the server runs and need no manual editing:
-
-| File | Contents |
-|---|---|
-| `runtime_samples.json` | Rolling battery/activity samples for the runtime estimator |
-| `mow_history.json` | Actual mowing seconds per day (pruned to 90 days); seeds the planner's interval constraint and the adaptive-mowing backlog |
-| `planned_sessions.json` | Upcoming planned sessions awaiting dispatch |
-| `plan_log.json` | Per-day decision log from the last planning run |
+> The optional reconnect PIN is stored in `reconnect_config.json` as JSON, not encrypted. Restrict filesystem access and do not publish or back up that file to an untrusted location. PINs are not included in activity events or rendered in the GUI after a failed connection.
 
 ---
 
@@ -465,24 +507,19 @@ python mower_test_cli.py
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                 Sir Schnittalot Stack                   │
-│                                                         │
-│  Browser  ──HTTP──►  web_app.py  (FastAPI / uvicorn)   │
-│                           │                             │
-│        ┌──────────────────┼──────────────────┐          │
-│        │                  │                  │          │
-│   planner.py         automower_ble/    background loops │
-│  PlannerAgent +       mower.py         (reconnect /     │
-│  WeatherWatchdog      protocol.py       sampler /       │
-│        │              protocol.json     idle-sleep)     │
-│        │                  │                  │          │
-│  Open-Meteo API       BLE (bleak) ◄──────────┘          │
-│  (forecast +              │                             │
-│   current wx)             │                             │
-│                    Husqvarna Automower                  │
-└─────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    B[Browser<br/>five-section GUI] -- HTTP --> W[web_app.py<br/>FastAPI composition]
+    W --> M[web_models.py<br/>validated requests]
+    W --> D[web_dto.py<br/>public responses]
+    W --> S[web_services.py<br/>calendar transitions]
+    W --> P[planner.py<br/>PlannerAgent + WeatherWatchdog]
+    W --> R[store.py<br/>automower.db]
+    W --> A[automower_ble/<br/>protocol + mower]
+    P --> O[Open-Meteo<br/>forecast + geocoding]
+    A --> H[(Husqvarna Automower)]
+    W --> L[Background tasks<br/>reconnect + sampler + idle sleep]
+    L --> A
 ```
 
 ### Components
@@ -508,13 +545,13 @@ python mower_test_cli.py
 | `ble_scanner.py` | Standalone CLI scanner that lists nearby Husqvarna BLE devices |
 | `mower_test_cli.py` | Interactive CLI for exercising mower commands without the web app |
 | `tests/` | `pytest` suite — BLE protocol, web API, planner logic, growth model, weather-watchdog coordination, and Playwright UI tests |
-| `docs/make_screenshots.py` | Regenerates the screenshots in `docs/images/` from synthetic demo data |
-| `planner_config.json` | Persisted planner settings (location, windows, thresholds, protections, watchdog) |
-| `reconnect_config.json` | Persisted BLE address, channel ID, PIN, and auto-reconnect flag |
-| `runtime_samples.json` | Rolling battery/activity samples used by the runtime estimator |
-| `mow_history.json` | Actual recorded mowing time per day (seeds the planner's interval constraint and adaptive-mowing backlog) |
-| `planned_sessions.json` | Upcoming planned mowing sessions dispatched by the planner's executor |
-| `plan_log.json` | Per-day decision log from the last planning run (shown in the Planner tab) |
+| `new_gui_concept/screenshots/` | Synthetic five-section UI captures used as visual references in this README |
+| `planner_config.json` | Persisted location, rules, protections, watchdog, and seasonal settings |
+| `reconnect_config.json` | Persisted BLE address, channel ID, optional PIN, and auto-reconnect flag |
+| `automower.db` | Authoritative SQLite store for sessions, observed segments, samples, GPS, commands, events, plans, and calendar backups |
+| `planned_sessions.json` | Planner executor working copy of upcoming sessions |
+| `plan_log.json` | Compatibility/diagnostic copy of the latest per-day planner decisions |
+| `runtime_samples.json`, `mow_history.json` | Legacy import sources; active runtime data is in `automower.db` |
 
 ### BLE features
 
@@ -531,21 +568,14 @@ python mower_test_cli.py
 
 ### Running Tests
 
-The BLE protocol tests run with no extra dependencies:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-The full suite (protocol + web API + planner + growth + watchdog) uses `pytest`. Install
-the test extras and run:
+The full non-browser suite uses `pytest` and needs no Bluetooth hardware. Install the test extras and run:
 
 ```bash
 pip install -e ".[test]"
-pytest                      # protocol, web API, planner, growth and watchdog tests
+pytest
 ```
 
-The web-API, planner and watchdog tests need no Bluetooth hardware — the BLE
+This covers BLE protocol behavior, web APIs, persistence, GPS, planner/growth logic, watchdog coordination, demo isolation, Home Assistant integration, and the bounded web-module/import checks. The web API, planner, and watchdog tests replace real BLE access with local fakes — the BLE
 `Mower` is replaced with a mock and the FastAPI app is driven in-process.
 
 The watchdog tests (`tests/test_watchdog.py`) specifically cover how the
@@ -576,16 +606,6 @@ pytest tests/test_ui_playwright.py
 > `pytest tests/test_ui_playwright.py` for the UI layer.
 
 The release gate commands, browser matrix, and accessibility checks are recorded in [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md). Physical mower evidence remains separate in [docs/HARDWARE_VERIFICATION.md](docs/HARDWARE_VERIFICATION.md).
-
-#### Regenerating the screenshots
-
-The pictures in `docs/images/` are produced by driving the real web app in a headless browser against synthetic weather, mow history and mower status — no hardware, network or personal configuration involved:
-
-```bash
-pip install -e ".[ui]"
-playwright install chromium
-python docs/make_screenshots.py
-```
 
 ### Command Protocol
 
