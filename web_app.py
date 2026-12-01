@@ -1599,12 +1599,54 @@ def _compute_runtime_estimate(
 
     # ── Projection ────────────────────────────────────────────────────────────
     cycle_h = mow_h + charge_h + other_h
+    if cycle_h <= 0:
+        return {
+            "sample_count": len(samples),
+            "data_source": "insufficient_data",
+            "rates": rates,
+            "current_status": current_status,
+            "projection": None,
+        }
     mow_efficiency_pct = round(mow_h / cycle_h * 100, 1)
+    total_s = int(round(duration_hours * 3600))
+    pattern = (
+        ("mowing", mow_h * 3600),
+        ("searching", other_h * 3600),
+        ("charging", charge_h * 3600),
+    )
+    raw_segments: list[tuple[str, float]] = []
+    remaining = float(total_s)
+    while remaining > 0.01:
+        for kind, component_s in pattern:
+            if remaining <= 0.01:
+                break
+            if component_s <= 0:
+                continue
+            used = min(remaining, component_s)
+            if raw_segments and raw_segments[-1][0] == kind:
+                raw_segments[-1] = (kind, raw_segments[-1][1] + used)
+            else:
+                raw_segments.append((kind, used))
+            remaining -= used
 
-    full_cycles = int(duration_hours / cycle_h)
-    remainder_h = duration_hours - full_cycles * cycle_h
-    rem_mow_h = min(remainder_h, mow_h)
-    rem_charge_h = max(0.0, remainder_h - mow_h)
+    segments: list[dict] = []
+    assigned_s = 0
+    cumulative_s = 0.0
+    for index, (kind, duration_s) in enumerate(raw_segments):
+        cumulative_s += duration_s
+        target_s = (
+            total_s
+            if index == len(raw_segments) - 1
+            else min(total_s, int(round(cumulative_s)))
+        )
+        rounded_s = max(0, target_s - assigned_s)
+        assigned_s = target_s
+        if rounded_s:
+            segments.append({"kind": kind, "duration_s": rounded_s})
+
+    totals = {"mowing": 0, "charging": 0, "searching": 0}
+    for segment in segments:
+        totals[segment["kind"]] += segment["duration_s"]
 
     return {
         "sample_count": len(samples),
@@ -1612,6 +1654,7 @@ def _compute_runtime_estimate(
         "rates": rates,
         "cycle": {
             "avg_mow_h_per_cycle": round(mow_h, 2),
+            "avg_search_h_per_cycle": round(other_h, 2),
             "avg_charge_h_per_cycle": round(charge_h, 2),
             "cycle_total_h": round(cycle_h, 2),
             "mow_efficiency_pct": mow_efficiency_pct,
@@ -1619,19 +1662,22 @@ def _compute_runtime_estimate(
         "current_status": current_status,
         "projection": {
             "duration_hours": duration_hours,
-            "estimated_mowing_hours": round(full_cycles * mow_h + rem_mow_h, 2),
-            "estimated_charging_hours": round(full_cycles * charge_h + rem_charge_h, 2),
-            "estimated_charge_stops": full_cycles + (1 if rem_charge_h > 0.0 else 0),
+            "estimated_mowing_hours": round(totals["mowing"] / 3600, 2),
+            "estimated_charging_hours": round(totals["charging"] / 3600, 2),
+            "estimated_searching_hours": round(totals["searching"] / 3600, 2),
+            "estimated_charge_stops": sum(
+                segment["kind"] == "charging" for segment in segments
+            ),
+            "segments": segments,
         },
     }
 
 
 @app.get("/api/runtime_estimate")
 async def get_runtime_estimate(duration_hours: float = 3.0):
-    """Estimate mowing vs charging time for a planned mowing session."""
+    """Estimate mowing, searching, and charging time for a session window."""
     _require_connection()
-    if duration_hours <= 0:
-        raise HTTPException(422, "duration_hours must be > 0")
+    _validate_manual_duration(duration_hours)
 
     battery, activity, remaining_charge, stats = await asyncio.gather(
         _mower.battery_level(),
@@ -3140,21 +3186,67 @@ async def gps_clear_track(session: str = "all"):
 # ─── Session history API ──────────────────────────────────────────────────────
 
 def _iso(ts: Optional[int]) -> Optional[str]:
-    return dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else None
+    if ts is None:
+        return None
+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
 
 
 def _session_summary(r: dict) -> dict:
-    """Flatten a session row into the shape the history and map views expect."""
+    """Serialize one session from its observed segment timeline when available."""
     started, ended = r["started_ts"], r["ended_ts"]
+    raw_segments = r.get("segments") or []
+    totals = {"mowing_s": 0, "charging_s": 0, "searching_s": 0}
+    for segment in raw_segments:
+        totals[f"{segment['kind']}_s"] += int(segment["end_ts"] - segment["start_ts"])
+
+    if raw_segments:
+        mowing_s = totals["mowing_s"]
+        charging_s: Optional[int] = totals["charging_s"]
+        searching_s: Optional[int] = totals["searching_s"]
+        elapsed_s: Optional[int] = sum(totals.values())
+    else:
+        mowing_s = int(r["mow_sec"])
+        charging_s = int(r["charge_sec"])
+        searching_s = int(r["search_sec"])
+        elapsed_s = None
+
+    if r["source"] == "gps":
+        charging_s = None
+        searching_s = None
+
+    if r["source"] in {"legacy", "import"}:
+        record_state = "imported"
+    elif ended is None:
+        record_state = "live"
+    elif raw_segments and r["source"] == "sampler":
+        record_state = "complete"
+    else:
+        record_state = "incomplete"
+
+    segments = [
+        {
+            "kind": segment["kind"],
+            "start": _iso(segment["start_ts"]),
+            "end": _iso(segment["end_ts"]),
+            "source": segment["source"],
+        }
+        for segment in raw_segments
+    ]
     return {
         "id": r["id"],
         "started": _iso(started),
         "ended": _iso(ended),
         "date": r["local_date"],
-        "elapsed_min": round(((ended or int(time.time())) - started) / 60),
-        "mow_min": round(r["mow_sec"] / 60),
-        "charge_min": round(r["charge_sec"] / 60),
-        "search_min": round(r["search_sec"] / 60),
+        "mowing_s": mowing_s,
+        "charging_s": charging_s,
+        "searching_s": searching_s,
+        "elapsed_s": elapsed_s,
+        "elapsed_min": round(elapsed_s / 60) if elapsed_s is not None else None,
+        "mow_min": round(mowing_s / 60),
+        "charge_min": round(charging_s / 60) if charging_s is not None else None,
+        "search_min": round(searching_s / 60) if searching_s is not None else None,
+        "segments": segments,
+        "record_state": record_state,
         "battery_start": r["battery_start"],
         "battery_end": r["battery_end"],
         "battery_min": r["battery_min"],

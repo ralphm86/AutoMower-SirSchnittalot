@@ -1,6 +1,6 @@
 # Backend Contracts For The New GUI
 
-API additions and clarifications needed by [gui-concept.html](gui-concept.html) and [USER_STORIES.md](USER_STORIES.md). As of 2026-11-30, C-01 through C-08 and C-10 through C-11 are implemented additively in the backend; C-09 segment-based session records remain pending. Existing endpoints (`/api/status`, `/api/planner/*`, `/api/schedule`, `/api/sessions`, `/api/messages`, `/api/winter/*`, `/api/command/*`) are kept so the current UI can keep working during the migration.
+API additions and clarifications needed by [gui-concept.html](gui-concept.html) and [USER_STORIES.md](USER_STORIES.md). As of 2026-12-01, C-01 through C-11 are implemented additively in the backend. Hardware-only assumptions and live mower-data comparisons remain explicitly called out below. Existing endpoints (`/api/status`, `/api/planner/*`, `/api/schedule`, `/api/sessions`, `/api/messages`, `/api/winter/*`, `/api/command/*`) are kept so the current UI can keep working during the migration.
 
 Conventions: timestamps are ISO 8601 with offset; durations are seconds unless the field name says otherwise; unknown values are `null`, never `0`.
 
@@ -144,7 +144,9 @@ Findings from reading the current code (not yet reproduced on live data; both lo
   4. A session that crosses midnight is attributed entirely to its start date.
 - The estimator timeline (`templates/index.html`, `Build alternating mow/charge segments`) is synthetic. With `source=statistics` the projection's cycle includes searching time, but the timeline alternates only mowing and charging, so the bar and the projected mowing hours can disagree.
 
-Next step: pick a few real recorded sessions (source `sampler`) and compare `elapsed` with the sum of the three buckets. If the cause is 1 or 2, store segments at record time (the shape above); if it is the estimator timeline, derive the bar from the projection's own numbers.
+**Implementation (Dec 2026):** schema v4 stores coalesced `session_segment` rows from sampler and GPS observations. New list and detail responses derive `elapsed_s` and activity totals from the same segment timeline, label legacy/pre-segment records `imported` or `incomplete`, and leave unavailable GPS-only categories as `null`. The runtime estimator now returns the exact server projection segments, including searching time, which the existing UI renders directly.
+
+The remaining step is hardware evidence: compare a few real sampler sessions against their observed activity transitions in spring 2027. That comparison can validate model assumptions, but it is not required for list/detail/timeline consistency because new records are segment-backed by construction.
 
 Unblocks: US-02, US-11.
 

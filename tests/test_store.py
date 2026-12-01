@@ -86,6 +86,81 @@ class TestSessionLifecycle:
         assert store.open_session_row() is None
         assert store.list_sessions()[0]["end_reason"] == "interrupted"
 
+    def test_segments_merge_contiguous_activity_and_drive_rollups(self):
+        t0 = int(dt.datetime.now().timestamp())
+        samples = [
+            (0, MOW, False),
+            (60, MOW, False),
+            (120, CHARGING, True),
+            (180, CHARGING, True),
+            (240, GOING_HOME, False),
+            (300, MOW, False),
+        ]
+        sid = None
+        for offset, activity, charging in samples:
+            sid = _tick(t0 + offset, activity, charging=charging)
+
+        segments = store.session_segments(sid)
+        assert [
+            (segment["kind"], segment["start_ts"] - t0, segment["end_ts"] - t0)
+            for segment in segments
+        ] == [
+            ("mowing", 0, 60),
+            ("charging", 60, 180),
+            ("searching", 180, 240),
+            ("mowing", 240, 300),
+        ]
+        session = store.get_session(sid)
+        assert session["mow_sec"] == 120
+        assert session["charge_sec"] == 120
+        assert session["search_sec"] == 60
+        totals = store.session_segment_totals(sid)
+        assert totals == {
+            "mowing_s": 120,
+            "charging_s": 120,
+            "searching_s": 60,
+            "elapsed_s": 300,
+        }
+
+    def test_stale_close_uses_last_observed_segment(self):
+        t0 = int(dt.datetime.now().timestamp()) - 10000
+        sid = _tick(t0, MOW)
+        _tick(t0 + 60, CHARGING, charging=True)
+        store.close_stale_sessions(now_ts=t0 + 10000)
+        session = store.get_session(sid)
+        assert session["ended_ts"] == t0 + 60
+        assert session["end_reason"] == "interrupted"
+
+    def test_segment_gap_is_capped_instead_of_fabricating_elapsed_time(self):
+        t0 = int(dt.datetime.now().timestamp())
+        sid = _tick(t0, MOW)
+        _tick(t0 + 600, MOW)
+        segments = store.session_segments(sid)
+        assert len(segments) == 1
+        assert segments[0]["start_ts"] == t0 + 480
+        assert segments[0]["end_ts"] == t0 + 600
+        assert store.session_segment_totals(sid)["elapsed_s"] == 120
+
+    def test_gps_segments_follow_capped_observed_dwell(self):
+        t0 = int(dt.datetime.now().timestamp())
+        sid = store.record_fix(t0, 52.52, 13.405, mowing=True)
+        store.record_fix(t0 + 10, 52.52, 13.405, mowing=True)
+        store.record_fix(t0 + 70, 52.53, 13.415, mowing=True)
+        segments = store.session_segments(sid)
+        assert sum(s["end_ts"] - s["start_ts"] for s in segments) == 40
+        assert store.session_segment_totals(sid)["mowing_s"] == 40
+
+    def test_cross_midnight_segment_keeps_start_date_attribution(self):
+        t0 = int(dt.datetime(2026, 1, 1, 23, 59).timestamp())
+        sid = _tick(t0, MOW)
+        _tick(t0 + 60, MOW)
+        session = store.get_session(sid)
+        segment = store.session_segments(sid)[0]
+        assert session["local_date"] == "2026-01-01"
+        assert segment["end_ts"] == t0 + 60
+        assert dt.datetime.fromtimestamp(segment["end_ts"]).date().isoformat() == "2026-01-02"
+        assert store.session_segment_totals(sid)["elapsed_s"] == 60
+
 
 # ─── Mow-history projection ───────────────────────────────────────────────────
 class TestMowHistoryProjection:
@@ -152,6 +227,42 @@ class TestPlansAndEvents:
             "detail": "MOWING",
         }
 
+    def test_v3_schema_migrates_session_segments_without_loss(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "v3.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE session (
+                    id INTEGER PRIMARY KEY,
+                    started_ts INTEGER NOT NULL,
+                    ended_ts INTEGER,
+                    last_mow_ts INTEGER,
+                    local_date TEXT NOT NULL,
+                    mow_sec INTEGER NOT NULL DEFAULT 0,
+                    charge_sec INTEGER NOT NULL DEFAULT 0,
+                    search_sec INTEGER NOT NULL DEFAULT 0,
+                    complete INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'sampler'
+                );
+                INSERT INTO session (
+                    id, started_ts, ended_ts, last_mow_ts, local_date,
+                    mow_sec, complete, source
+                ) VALUES (1, 1700000000, 1700003600, 1700003600,
+                          '2023-11-14', 3600, 1, 'sampler');
+                PRAGMA user_version = 3;
+            """)
+
+        store.init_db(db_path, import_legacy=False)
+        assert store._db().execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store.session_segments(1) == []
+        columns = {
+            row["name"]
+            for row in store._db().execute("PRAGMA table_info(session_segment)")
+        }
+        assert {"session_id", "kind", "start_ts", "end_ts", "source"} <= columns
+        assert store._db().execute("SELECT mow_sec FROM session WHERE id = 1").fetchone()[0] == 3600
+
     def test_v2_schema_migrates_calendar_backups_without_loss(self, tmp_path):
         import sqlite3
 
@@ -189,7 +300,7 @@ class TestPlansAndEvents:
             """)
 
         store.init_db(db_path, import_legacy=False)
-        assert store._db().execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store._db().execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
         tables = {
             row["name"]
             for row in store._db().execute(
@@ -443,6 +554,20 @@ class TestCoverage:
             store.record_fix(t0 + i * 10, 52.52, 13.405, mowing=True)
         assert store.get_session(sid)["mow_sec"] == 60
 
+    def test_gps_idle_close_keeps_last_observed_segment_end(self):
+        t0 = int(dt.datetime.now().timestamp())
+        sid = _tick(t0, MOW)
+        _tick(t0 + 60, CHARGING, charging=True)
+        store.record_fix(
+            t0 + store.SESSION_END_IDLE_S + 120,
+            52.52,
+            13.405,
+            mowing=False,
+        )
+        session = store.get_session(sid)
+        assert session["ended_ts"] == t0 + 60
+        assert session["end_reason"] == "idle"
+
     def test_stale_sample_does_not_imply_mowing(self):
         t0 = int(dt.datetime.now().timestamp())
         _tick(t0, MOW)
@@ -543,12 +668,15 @@ class TestCoverage:
         store.close_session(sid, t0 + 20, "manual")
         assert store.get_session(sid)["covered_m2"] == 1.0
 
-    def test_delete_session_removes_its_fixes(self):
+    def test_delete_session_removes_its_fixes_and_segments(self):
         t0 = int(dt.datetime.now().timestamp())
         sid = _tick(t0, MOW)
+        _tick(t0 + 60, MOW)
         store.record_fix(t0, 52.52, 13.405, mowing=True)
+        assert store.session_segments(sid)
         store.delete_session(sid)
         assert store.get_session(sid) is None
+        assert store.session_segments(sid) == []
         assert store.fix_count() == 0
 
 

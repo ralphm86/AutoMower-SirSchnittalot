@@ -1228,13 +1228,69 @@ class TestStatistics:
 
 # ─── Runtime estimate ─────────────────────────────────────────────────────────
 class TestRuntimeEstimate:
-    def test_rejects_zero_duration(self, connected_client):
-        assert connected_client.get("/api/runtime_estimate?duration_hours=0").status_code == 422
+    @pytest.mark.parametrize("duration", [0, 0.249, 12.001])
+    def test_rejects_out_of_range_duration(self, connected_client, duration):
+        response = connected_client.get(
+            f"/api/runtime_estimate?duration_hours={duration}"
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"] == {
+            "field": "duration_hours",
+            "min": 0.25,
+            "max": 12.0,
+        }
 
-    def test_falls_back_to_statistics(self, connected_client):
+    @pytest.mark.parametrize("duration", [0.25, 1.17, 3, 12])
+    def test_supported_duration_timeline_sums_exactly(
+        self, connected_client, duration
+    ):
+        response = connected_client.get(
+            f"/api/runtime_estimate?duration_hours={duration}"
+        )
+        assert response.status_code == 200
+        projection = response.json()["projection"]
+        assert sum(segment["duration_s"] for segment in projection["segments"]) == round(
+            duration * 3600
+        )
+
+    def test_projection_timeline_matches_duration_and_category_totals(
+        self, connected_client
+    ):
         body = connected_client.get("/api/runtime_estimate?duration_hours=3").json()
-        # No samples loaded → statistics-based source.
-        assert body["data_source"] in ("statistics", "insufficient_data")
+        assert body["data_source"] == "statistics"
+        projection = body["projection"]
+        assert projection is not None
+        segments = projection["segments"]
+        assert sum(segment["duration_s"] for segment in segments) == 3 * 3600
+        for kind in ("mowing", "charging", "searching"):
+            seconds = sum(
+                segment["duration_s"]
+                for segment in segments
+                if segment["kind"] == kind
+            )
+            assert seconds / 3600 == pytest.approx(
+                projection[f"estimated_{kind}_hours"], abs=0.01
+            )
+        assert any(segment["kind"] == "searching" for segment in segments)
+        assert body["cycle"]["avg_search_h_per_cycle"] > 0
+
+    def test_zero_cycle_statistics_are_insufficient_data(
+        self, web, connected_client
+    ):
+        async def command(name, **kwargs):
+            if name == "GetAllStatistics":
+                return {
+                    "totalCuttingTime": 0,
+                    "totalChargingTime": 0,
+                    "totalSearchingTime": 0,
+                    "numberOfChargingCycles": 1,
+                }
+            return 0 if name == "GetRemainingChargingTime" else None
+
+        web._mower.command.side_effect = command
+        body = connected_client.get("/api/runtime_estimate?duration_hours=1").json()
+        assert body["data_source"] == "insufficient_data"
+        assert body["projection"] is None
 
     def test_clear_samples(self, connected_client):
         r = connected_client.delete("/api/runtime_samples")
@@ -1501,18 +1557,83 @@ class TestSessionHistory:
     def test_empty_history(self, client):
         assert client.get("/api/sessions").json()["sessions"] == []
 
-    def test_list_reports_rollups(self, client, isolated_store):
+    def test_list_reports_rollups_and_truthful_segments(self, client, isolated_store):
         t0 = T0
         for i, batt in enumerate([90, 80, 70]):
             self._tick(isolated_store, t0 + i * 60, self.MOW, batt)
+        self._tick(isolated_store, t0 + 180, self.CHARGING, 65)
 
         s = client.get("/api/sessions").json()["sessions"][0]
         assert s["mow_min"] == 2
+        assert s["mowing_s"] == 120
+        assert s["charging_s"] == 60
+        assert s["searching_s"] == 0
+        assert s["elapsed_s"] == 180
+        assert s["record_state"] == "live"
+        assert [segment["kind"] for segment in s["segments"]] == [
+            "mowing",
+            "charging",
+        ]
+        assert s["segments"][0]["start"].endswith("+00:00") or "+" in s["segments"][0]["start"]
         assert s["battery_start"] == 90
-        assert s["battery_min"] == 70
+        assert s["battery_min"] == 65
         assert s["active"] is True
 
-    def test_detail_returns_samples_and_events(self, client, isolated_store):
+    def test_imported_session_does_not_fabricate_segments_or_elapsed(
+        self, client, isolated_store
+    ):
+        isolated_store.record_mowing_day(dt.date.today(), 900)
+        session = client.get("/api/sessions").json()["sessions"][0]
+        assert session["record_state"] == "imported"
+        assert session["mowing_s"] == 900
+        assert session["charging_s"] == 0
+        assert session["searching_s"] == 0
+        assert session["elapsed_s"] is None
+        assert session["segments"] == []
+
+    def test_pre_segment_session_is_incomplete(self, client, isolated_store):
+        sid = isolated_store.open_session(T0, battery=80)
+        isolated_store.close_session(sid, T0 + 60, end_reason="interrupted")
+        session = client.get("/api/sessions").json()["sessions"][0]
+        assert session["record_state"] == "incomplete"
+        assert session["elapsed_s"] is None
+        assert session["segments"] == []
+
+    def test_complete_session_has_matching_list_and_detail_totals(
+        self, client, isolated_store
+    ):
+        t0 = T0
+        self._tick(isolated_store, t0, self.MOW, 90)
+        self._tick(isolated_store, t0 + 60, self.MOW, 85)
+        self._tick(isolated_store, t0 + 120, self.CHARGING, 80)
+        sid = isolated_store.latest_session_id()
+        isolated_store.close_session(sid, t0 + 120, end_reason="manual", battery_end=80)
+
+        list_summary = client.get("/api/sessions").json()["sessions"][0]
+        detail_summary = client.get(f"/api/sessions/{sid}").json()["session"]
+        assert detail_summary == list_summary
+        assert detail_summary["record_state"] == "complete"
+        assert detail_summary["mowing_s"] == 60
+        assert detail_summary["charging_s"] == 60
+        assert detail_summary["elapsed_s"] == 120
+        assert detail_summary["end_reason"] == "manual"
+
+    def test_gps_only_record_marks_unobserved_categories_unavailable(
+        self, client, isolated_store
+    ):
+        isolated_store.record_fix(T0, 52.52, 13.405, mowing=True)
+        isolated_store.record_fix(T0 + 10, 52.52, 13.405, mowing=True)
+        session = client.get("/api/sessions").json()["sessions"][0]
+        assert session["source"] == "gps"
+        assert session["record_state"] == "live"
+        assert session["mowing_s"] == 10
+        assert session["charging_s"] is None
+        assert session["searching_s"] is None
+        assert session["elapsed_s"] == 10
+        assert len(session["segments"]) == 1
+        assert session["segments"][0]["source"] == "gps"
+
+    def test_detail_returns_samples_events_and_segments(self, client, isolated_store):
         t0 = T0
         self._tick(isolated_store, t0, self.MOW, 90)
         self._tick(isolated_store, t0 + 60, self.MOW, 85)
@@ -1524,6 +1645,10 @@ class TestSessionHistory:
         assert body["session"]["id"] == sid
         assert [s["battery"] for s in body["samples"]] == [90, 85, 80]
         assert body["samples"][0]["activity_name"] == "MOWING"
+        assert [segment["kind"] for segment in body["session"]["segments"]] == [
+            "mowing",
+            "charging",
+        ]
         # Only transitions become events, not every sample.
         kinds = [(e["kind"], e["detail"]) for e in body["events"]]
         assert kinds == [("activity", "MOWING"), ("activity", "CHARGING")]

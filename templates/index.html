@@ -1889,8 +1889,9 @@ async function loadRuntimeEstimate() {
     const p = e.projection;
     const c = e.cycle;
     const totalMin = durationH * 60;
-    const mowMin   = c.avg_mow_h_per_cycle * 60;
-    const chgMin   = c.avg_charge_h_per_cycle * 60;
+    const mowMin = c.avg_mow_h_per_cycle * 60;
+    const chgMin = c.avg_charge_h_per_cycle * 60;
+    const searchMin = (c.avg_search_h_per_cycle || 0) * 60;
 
     // ── Helpers ──────────────────────────────────────────────────────────────
     function fmtMin(min) {
@@ -1901,29 +1902,26 @@ async function loadRuntimeEstimate() {
       return `${m}m`;
     }
 
-    // ── Build alternating mow/charge segments ─────────────────────────────
-    const segments = [];
-    let rem = totalMin;
-    while (rem > 0.5) {
-      const m = Math.min(rem, mowMin);
-      segments.push({ type: 'mow', min: m });
-      rem -= m;
-      if (rem <= 0.5) break;
-      const ch = Math.min(rem, chgMin);
-      segments.push({ type: 'chg', min: ch });
-      rem -= ch;
-    }
+    // ── Timeline from the backend projection ─────────────────────────────────
+    const segments = (p.segments || []).map(seg => ({
+      type: seg.kind,
+      min: seg.duration_s / 60,
+    }));
+    const segmentStyle = {
+      mowing: ['#198754', 'text-white', 'Mowing'],
+      charging: ['#ffc107', 'text-dark', 'Charging'],
+      searching: ['#6c757d', 'text-white', 'Searching'],
+    };
 
     // ── Timeline bar ─────────────────────────────────────────────────────────
     const barHtml = segments.map(seg => {
-      const pct  = seg.min / totalMin * 100;
+      const pct = seg.min / totalMin * 100;
       const wide = pct > 7;
-      const lbl  = wide ? fmtMin(seg.min) : '';
-      const bg   = seg.type === 'mow' ? '#198754' : '#ffc107';
-      const fg   = seg.type === 'mow' ? 'text-white' : 'text-dark';
+      const lbl = wide ? fmtMin(seg.min) : '';
+      const [bg, fg, name] = segmentStyle[seg.type];
       return `<div class="d-flex align-items-center justify-content-center ${fg} small fw-semibold"
         style="width:${pct.toFixed(2)}%;background:${bg};overflow:hidden;white-space:nowrap;flex-shrink:0"
-        title="${seg.type === 'mow' ? 'Mowing' : 'Charging'}: ${fmtMin(seg.min)}">${escHtml(lbl)}</div>`;
+        title="${name}: ${fmtMin(seg.min)}">${escHtml(lbl)}</div>`;
     }).join('');
 
     // ── Time ruler (non-overlapping labels) ───────────────────────────────
@@ -1957,6 +1955,7 @@ async function loadRuntimeEstimate() {
       ${rulerHtml}
       <div class="d-flex flex-wrap gap-3 mb-4 small text-muted">
         <span><span class="badge bg-success">&nbsp;</span> Mowing (~${fmtMin(mowMin)} / cycle)</span>
+        ${searchMin > 0 ? `<span><span class="badge bg-secondary">&nbsp;</span> Searching (~${fmtMin(searchMin)} / cycle)</span>` : ''}
         <span><span class="badge bg-warning text-dark">&nbsp;</span> Charging (~${fmtMin(chgMin)} / cycle)</span>
       </div>
 
@@ -1964,6 +1963,7 @@ async function loadRuntimeEstimate() {
       <div class="fw-semibold small text-uppercase text-muted mb-2">This Session (${durationH} h)</div>
       <div class="row g-2 mb-4">
         ${statCard('bi-scissors', 'Total Mowing', p.estimated_mowing_hours + ' h', 'success')}
+        ${p.estimated_searching_hours > 0 ? statCard('bi-signpost-split', 'Searching', p.estimated_searching_hours + ' h', 'secondary') : ''}
         ${statCard('bi-battery-charging', 'Total Charging', p.estimated_charging_hours + ' h', 'warning')}
         ${statCard('bi-arrow-repeat', 'Charge Stops', p.estimated_charge_stops, 'warning')}
         ${statCard('bi-pie-chart', 'Session Efficiency', sessEffPct + ' %', sessEffPct >= 60 ? 'success' : 'secondary')}
@@ -2945,8 +2945,8 @@ function fmtDateTime(isoStr) {
 let _histSelectedId = null;
 
 function _fmtMin(min) {
-  if (!min) return '0 m';
-  const h = Math.floor(min / 60), m = min % 60;
+  if (min == null) return '—';
+  const h = Math.floor(min / 60), m = Math.max(0, Math.round(min % 60));
   return h ? `${h} h ${m} m` : `${m} m`;
 }
 
@@ -3034,6 +3034,21 @@ const _EVENT_STYLE = {
   watchdog_resume: 'info',
 };
 
+function _segmentTimeline(segments) {
+  if (!segments.length) {
+    return '<p class="text-muted small mb-0">No observed interval timeline is available for this record.</p>';
+  }
+  const style = { mowing: 'success', charging: 'warning', searching: 'secondary' };
+  return '<ul class="list-group list-group-flush small">' + segments.map(segment => {
+    const duration = Math.max(0, (new Date(segment.end) - new Date(segment.start)) / 1000);
+    return `<li class="list-group-item px-0 py-1 d-flex gap-2 align-items-center">
+      <span class="badge bg-${style[segment.kind] || 'secondary'}">${escHtml(segment.kind)}</span>
+      <span>${escHtml(fmtDateTime(segment.start))} → ${escHtml(fmtDateTime(segment.end))}</span>
+      <span class="text-muted ms-auto">${escHtml(_fmtMin(Math.round(duration / 60)))}</span>
+    </li>`;
+  }).join('') + '</ul>';
+}
+
 function _eventTimeline(events) {
   if (!events.length) return '<p class="text-muted small mb-0">No events recorded.</p>';
   return '<ul class="list-group list-group-flush small">' + events.map(e => {
@@ -3067,6 +3082,7 @@ async function showSessionDetail(id, quiet = false) {
       <dl class="row small mb-3">
         <dt class="col-5">Started</dt>    <dd class="col-7">${escHtml(fmtDateTime(s.started))}</dd>
         <dt class="col-5">Ended</dt>      <dd class="col-7">${s.ended ? escHtml(fmtDateTime(s.ended)) : '<span class="badge bg-success">still running</span>'}</dd>
+        <dt class="col-5">Record</dt>     <dd class="col-7">${escHtml(s.record_state)}</dd>
         <dt class="col-5">Elapsed</dt>    <dd class="col-7">${_fmtMin(s.elapsed_min)}</dd>
         <dt class="col-5">Mowing</dt>     <dd class="col-7">${_fmtMin(s.mow_min)}</dd>
         <dt class="col-5">Charging</dt>   <dd class="col-7">${_fmtMin(s.charge_min)}</dd>
@@ -3078,7 +3094,9 @@ async function showSessionDetail(id, quiet = false) {
       </dl>
       <h6>Battery</h6>
       ${_batterySparkline(d.samples)}
-      <h6 class="mt-3">Timeline</h6>
+      <h6 class="mt-3">Observed intervals</h6>
+      ${_segmentTimeline(s.segments)}
+      <h6 class="mt-3">Events</h6>
       ${_eventTimeline(d.events)}
       <div class="mt-3">
         <button class="btn btn-outline-danger btn-sm" onclick="deleteHistorySession(${id})">

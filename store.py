@@ -9,14 +9,15 @@ any intermediate charge cycles.
 Everything observed during a session hangs off that one entity:
 
     session ──┬── sample   (battery / activity time series)
+              ├── segment  (observed mowing / charging / searching intervals)
               ├── fix      (GPS positions, source for the coverage heat map)
               └── event    (watchdog parks, errors, overrides, plan dispatch)
 
 Design notes
 ------------
-* Rollup columns (mow_sec, charge_sec, battery_*) are maintained incrementally
-  on the session row, so history survives pruning of the raw sample/fix rows
-  and ``get_mow_sec_today()`` is accurate even while a session is still open.
+* New sampler/GPS sessions derive mowing, charging and searching rollups from
+  observed ``session_segment`` rows.  Raw samples and fixes can be pruned while
+  summaries, GPS coverage and ``get_mow_sec_today()`` remain stable.
 * All functions are synchronous.  SQLite writes here are single-row and
   sub-millisecond under WAL, but callers on the asyncio event loop should wrap
   scanning queries in ``asyncio.to_thread()``.
@@ -42,7 +43,7 @@ from automower_ble.protocol import MowerActivity
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path("automower.db")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # A session is considered finished once the mower has not been MOWING for this
 # long.  It must comfortably exceed a full recharge so that a mow → charge → mow
@@ -103,6 +104,17 @@ CREATE TABLE IF NOT EXISTS session (
 );
 CREATE INDEX IF NOT EXISTS idx_session_date ON session(local_date);
 CREATE INDEX IF NOT EXISTS idx_session_open ON session(ended_ts);
+
+CREATE TABLE IF NOT EXISTS session_segment (
+    id         INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    start_ts   INTEGER NOT NULL,
+    end_ts     INTEGER NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'sampler'
+);
+CREATE INDEX IF NOT EXISTS idx_session_segment_session
+    ON session_segment(session_id, start_ts);
 
 CREATE TABLE IF NOT EXISTS sample (
     ts         INTEGER PRIMARY KEY,
@@ -220,6 +232,19 @@ def _migrate_db(current_version: int) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_schedule_backup_taken
                 ON schedule_backup(taken_at);
+        """)
+    if current_version < 4:
+        _db().executescript("""
+            CREATE TABLE IF NOT EXISTS session_segment (
+                id         INTEGER PRIMARY KEY,
+                session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL,
+                start_ts   INTEGER NOT NULL,
+                end_ts     INTEGER NOT NULL,
+                source     TEXT NOT NULL DEFAULT 'sampler'
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_segment_session
+                ON session_segment(session_id, start_ts);
         """)
 
     if current_version > SCHEMA_VERSION:
@@ -593,14 +618,23 @@ def open_session(
     return sid
 
 
+def _last_session_observed_ts(session_id: int, fallback_ts: int) -> int:
+    row = _db().execute(
+        "SELECT MAX(end_ts) AS end_ts FROM session_segment WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    return int(row["end_ts"]) if row and row["end_ts"] is not None else int(fallback_ts)
+
+
 def close_session(
     session_id: int,
     ended_ts: int,
     end_reason: str = "unknown",
     battery_end: Optional[int] = None,
 ) -> None:
-    """Mark a session finished."""
+    """Mark a session finished without ending before its observed timeline."""
     with _lock:
+        ended_ts = max(ended_ts, _last_session_observed_ts(session_id, ended_ts))
         _db().execute(
             "UPDATE session SET ended_ts = ?, end_reason = ?, complete = 1, "
             "battery_end = COALESCE(?, battery_end) WHERE id = ?",
@@ -636,7 +670,97 @@ def close_stale_sessions(now_ts: Optional[int] = None) -> None:
         for row in rows:
             last = row["last_mow_ts"] or row["started_ts"]
             if now_ts - last > SESSION_END_IDLE_S:
-                close_session(row["id"], last, end_reason="interrupted")
+                ended_at = _last_session_observed_ts(row["id"], last)
+                close_session(row["id"], ended_at, end_reason="interrupted")
+
+
+# ─── Session segments ─────────────────────────────────────────────────────────
+def _segment_kind(activity: int) -> Optional[str]:
+    if activity == _MOW:
+        return "mowing"
+    if activity == _CHARGING:
+        return "charging"
+    if activity in _SEARCHING:
+        return "searching"
+    return None
+
+
+def _refresh_segment_rollups(session_id: int) -> None:
+    rows = _db().execute(
+        "SELECT kind, SUM(end_ts - start_ts) AS seconds FROM session_segment "
+        "WHERE session_id = ? GROUP BY kind",
+        (session_id,),
+    ).fetchall()
+    totals = {row["kind"]: int(row["seconds"] or 0) for row in rows}
+    _db().execute(
+        "UPDATE session SET mow_sec = ?, charge_sec = ?, search_sec = ? "
+        "WHERE id = ?",
+        (
+            totals.get("mowing", 0),
+            totals.get("charging", 0),
+            totals.get("searching", 0),
+            session_id,
+        ),
+    )
+
+
+def record_session_segment(
+    session_id: int,
+    kind: str,
+    start_ts: int,
+    end_ts: int,
+    source: str = "sampler",
+) -> Optional[int]:
+    """Append or extend an observed contiguous session interval."""
+    if kind not in {"mowing", "charging", "searching"}:
+        raise ValueError(f"Unsupported session segment kind: {kind}")
+    if end_ts <= start_ts:
+        return None
+    with _lock:
+        previous = _db().execute(
+            "SELECT id, kind, end_ts, source FROM session_segment "
+            "WHERE session_id = ? ORDER BY end_ts DESC, id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if (
+            previous is not None
+            and previous["kind"] == kind
+            and previous["source"] == source
+            and int(previous["end_ts"]) == start_ts
+        ):
+            segment_id = int(previous["id"])
+            _db().execute(
+                "UPDATE session_segment SET end_ts = ? WHERE id = ?",
+                (end_ts, segment_id),
+            )
+        else:
+            cursor = _db().execute(
+                "INSERT INTO session_segment "
+                "(session_id, kind, start_ts, end_ts, source) VALUES (?, ?, ?, ?, ?)",
+                (session_id, kind, start_ts, end_ts, source),
+            )
+            segment_id = int(cursor.lastrowid)
+        _refresh_segment_rollups(session_id)
+        _db().commit()
+        return segment_id
+
+
+def session_segments(session_id: int) -> list[dict]:
+    rows = _db().execute(
+        "SELECT id, session_id, kind, start_ts, end_ts, source "
+        "FROM session_segment WHERE session_id = ? ORDER BY start_ts, id",
+        (session_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def session_segment_totals(session_id: int) -> dict:
+    segments = session_segments(session_id)
+    totals = {"mowing_s": 0, "charging_s": 0, "searching_s": 0}
+    for segment in segments:
+        totals[f"{segment['kind']}_s"] += int(segment["end_ts"] - segment["start_ts"])
+    totals["elapsed_s"] = sum(totals.values())
+    return totals
 
 
 # ─── Samples ──────────────────────────────────────────────────────────────────
@@ -658,44 +782,49 @@ def record_sample(
     """
     with _lock:
         prev = _db().execute(
-            "SELECT activity, error_code FROM sample ORDER BY ts DESC LIMIT 1"
+            "SELECT ts, session_id, activity, error_code FROM sample "
+            "ORDER BY ts DESC LIMIT 1"
         ).fetchone()
         session = open_session_row()
         sid: Optional[int] = session["id"] if session else None
+        opened_now = False
 
-        if activity == _MOW:
-            if sid is None:
-                sid = open_session(ts, battery=battery)
-                session = open_session_row()
-            # Credit the elapsed interval, clamped so a long BLE outage does not
-            # inflate the total with time the mower may not have been mowing.
-            elapsed = min(ts - (session["last_mow_ts"] or ts), interval_s * 2) \
-                if session else 0
+        if activity == _MOW and sid is None:
+            sid = open_session(ts, battery=battery)
+            session = open_session_row()
+            opened_now = True
+
+        kind = _segment_kind(activity)
+        elapsed = 0
+        if (
+            session is not None
+            and sid is not None
+            and not opened_now
+            and prev is not None
+            and prev["session_id"] == sid
+        ):
+            elapsed = min(max(0, ts - int(prev["ts"])), interval_s * 2)
+        if sid is not None and kind is not None and elapsed:
+            record_session_segment(sid, kind, ts - elapsed, ts)
+
+        if sid is not None and battery is not None:
             _db().execute(
-                "UPDATE session SET mow_sec = mow_sec + ?, last_mow_ts = ? WHERE id = ?",
-                (max(0, elapsed), ts, sid),
+                "UPDATE session SET battery_start = COALESCE(battery_start, ?), "
+                "battery_min = MIN(COALESCE(battery_min, ?), ?) WHERE id = ?",
+                (battery, battery, battery, sid),
             )
-            if battery is not None:
-                _db().execute(
-                    "UPDATE session SET battery_start = COALESCE(battery_start, ?), "
-                    "battery_min = MIN(COALESCE(battery_min, ?), ?) WHERE id = ?",
-                    (battery, battery, battery, sid),
-                )
+
+        if sid is not None and activity == _MOW:
+            _db().execute(
+                "UPDATE session SET last_mow_ts = ? WHERE id = ?",
+                (ts, sid),
+            )
         elif sid is not None:
-            if activity == _CHARGING:
-                _db().execute(
-                    "UPDATE session SET charge_sec = charge_sec + ? WHERE id = ?",
-                    (interval_s, sid),
-                )
-            elif activity in _SEARCHING:
-                _db().execute(
-                    "UPDATE session SET search_sec = search_sec + ? WHERE id = ?",
-                    (interval_s, sid),
-                )
             # Session has been idle long enough to be considered finished.
             last_mow = session["last_mow_ts"] or session["started_ts"]
             if ts - last_mow > SESSION_END_IDLE_S:
-                close_session(sid, last_mow, end_reason="idle", battery_end=battery)
+                ended_at = _last_session_observed_ts(sid, last_mow)
+                close_session(sid, ended_at, end_reason="idle", battery_end=battery)
                 sid = None
 
         _db().execute(
@@ -797,20 +926,20 @@ def record_fix(
             # BLE is idle-suspended and GPS is the only live data source.
             last_mow = session["last_mow_ts"] or session["started_ts"]
             if ts - last_mow > SESSION_END_IDLE_S:
-                close_session(sid, last_mow, end_reason="idle")
+                ended_at = _last_session_observed_ts(sid, last_mow)
+                close_session(sid, ended_at, end_reason="idle")
                 sid = None
         if sid is None and mowing:
             sid = open_session(ts, source="gps")
-        elif sid is not None and mowing:
-            # For a GPS-opened session there are no sampler ticks to maintain
-            # the rollup, so credit the elapsed time here instead.  Sampler-owned
-            # sessions must not be touched or the total would be counted twice.
-            if session is not None and session["source"] == "gps":
-                elapsed = min(ts - (session["last_mow_ts"] or ts), _MAX_DWELL_GAP_S)
-                _db().execute(
-                    "UPDATE session SET mow_sec = mow_sec + ? WHERE id = ?",
-                    (max(0, elapsed), sid),
-                )
+            session = open_session_row()
+        elif sid is not None and mowing and session is not None and session["source"] == "gps":
+            elapsed = min(
+                max(0, ts - (session["last_mow_ts"] or ts)),
+                _MAX_DWELL_GAP_S,
+            )
+            if elapsed:
+                record_session_segment(sid, "mowing", ts - elapsed, ts, source="gps")
+        if sid is not None and mowing:
             _db().execute(
                 "UPDATE session SET last_mow_ts = MAX(COALESCE(last_mow_ts, 0), ?) "
                 "WHERE id = ?", (ts, sid),
@@ -1106,7 +1235,10 @@ def list_sessions(limit: int = 50, with_fixes_only: bool = False) -> list[dict]:
         LIMIT ?
         """, (limit,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    sessions = [dict(r) for r in rows]
+    for session in sessions:
+        session["segments"] = session_segments(session["id"])
+    return sessions
 
 
 def get_session(session_id: int) -> Optional[dict]:
@@ -1120,6 +1252,7 @@ def session_detail(session_id: int) -> Optional[dict]:
     if session is None:
         return None
     session["fix_count"] = fix_count(session_id)
+    session["segments"] = session_segments(session_id)
     samples = [
         {**s, "activity_name": _activity_name(s["activity"])}
         for s in samples_for_session(session_id)
@@ -1144,6 +1277,7 @@ def delete_session(session_id: int) -> None:
     with _lock:
         _db().execute("DELETE FROM fix WHERE session_id = ?", (session_id,))
         _db().execute("DELETE FROM event WHERE session_id = ?", (session_id,))
+        _db().execute("DELETE FROM session_segment WHERE session_id = ?", (session_id,))
         _db().execute("UPDATE sample SET session_id = NULL WHERE session_id = ?",
                       (session_id,))
         _db().execute("DELETE FROM session WHERE id = ?", (session_id,))
