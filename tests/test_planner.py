@@ -73,6 +73,15 @@ def _good_forecast(days=7):
 
 # ─── plan_schedule ────────────────────────────────────────────────────────────
 class TestPlanSchedule:
+    def test_placeholder_requires_all_day_flags_to_match(self):
+        placeholder = planner.placeholder_schedule()[0]
+        assert planner.is_placeholder_schedule([placeholder])
+        placeholder.on_tuesday = True
+        assert not planner.is_placeholder_schedule([placeholder])
+        assert planner.schedules_match(
+            planner.placeholder_schedule(), planner.placeholder_schedule()
+        )
+
     def test_no_windows_schedules_nothing(self):
         sessions, log = plan_schedule(_cfg(available_windows=[]), _good_forecast())
         assert sessions == []
@@ -264,6 +273,38 @@ class TestParseForecast:
 
 # ─── Planner runtime freshness ────────────────────────────────────────────────
 class TestPlannerRuntimeFreshness:
+    async def test_placeholder_write_backs_up_legacy_calendar_first(self):
+        from automower_ble.protocol import TaskInformation
+        from unittest.mock import AsyncMock, MagicMock
+
+        user_task = TaskInformation(
+            next_start_time=36000,
+            duration_in_seconds=7200,
+            on_monday=True,
+            on_tuesday=False,
+            on_wednesday=True,
+            on_thursday=False,
+            on_friday=False,
+            on_saturday=False,
+            on_sunday=False,
+        )
+        mower = MagicMock()
+        mower.get_all_tasks = AsyncMock(
+            side_effect=[[user_task], planner.placeholder_schedule()]
+        )
+        mower.set_schedule = AsyncMock()
+
+        agent = planner.PlannerAgent()
+        await agent._install_placeholder_if_needed(mower)
+
+        backup = store.latest_schedule_backup()
+        assert backup is not None
+        assert backup["reason"] == "smart_start_recovery"
+        assert backup["tasks"][0]["start_seconds"] == 36000
+        assert backup["tasks"][0]["wednesday"] is True
+        written = mower.set_schedule.await_args.args[0]
+        assert planner.is_placeholder_schedule(written)
+
     async def test_successful_run_records_forecast_time_and_timezone(
         self, monkeypatch
     ):

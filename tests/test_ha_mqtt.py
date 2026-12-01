@@ -1,6 +1,7 @@
 """Home Assistant MQTT bridge: state mapping, discovery payload and command handling."""
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -279,3 +280,23 @@ class TestWebAppWiring:
         msg = await web._ha_run_command("pause", {})
         assert "paused" in msg.lower()
         web._mower.mower_pause.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("enabled", "target", "restore"),
+        [(True, "smart", False), (False, "classic", True)],
+    )
+    async def test_planner_switch_uses_calendar_transition(
+        self, web, monkeypatch, enabled, target, restore
+    ):
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {"enabled": not enabled},
+        )
+        transition = AsyncMock(return_value={"mode": target, "verified": True})
+        monkeypatch.setattr(web, "_transition_control_mode", transition)
+
+        await web._ha_set_planner_enabled(enabled)
+        transition.assert_awaited_once_with(
+            target, restore_calendar=restore
+        )

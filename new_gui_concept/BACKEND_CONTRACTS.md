@@ -1,6 +1,6 @@
 # Backend Contracts For The New GUI
 
-API additions and clarifications needed by [gui-concept.html](gui-concept.html) and [USER_STORIES.md](USER_STORIES.md). As of 2026-11-30, C-01 through C-04, C-06 through C-08, and C-10 through C-11 are implemented additively in the backend; C-05 calendar recovery and C-09 segment-based session records remain pending. Existing endpoints (`/api/status`, `/api/planner/*`, `/api/schedule`, `/api/sessions`, `/api/messages`, `/api/winter/*`, `/api/command/*`) are kept so the current UI can keep working during the migration.
+API additions and clarifications needed by [gui-concept.html](gui-concept.html) and [USER_STORIES.md](USER_STORIES.md). As of 2026-11-30, C-01 through C-08 and C-10 through C-11 are implemented additively in the backend; C-09 segment-based session records remain pending. Existing endpoints (`/api/status`, `/api/planner/*`, `/api/schedule`, `/api/sessions`, `/api/messages`, `/api/winter/*`, `/api/command/*`) are kept so the current UI can keep working during the migration.
 
 Conventions: timestamps are ISO 8601 with offset; durations are seconds unless the field name says otherwise; unknown values are `null`, never `0`.
 

@@ -152,6 +152,59 @@ class TestPlansAndEvents:
             "detail": "MOWING",
         }
 
+    def test_v2_schema_migrates_calendar_backups_without_loss(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "v2.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE event (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER,
+                    ts INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'mower',
+                    kind TEXT NOT NULL,
+                    result TEXT NOT NULL DEFAULT 'observed',
+                    detail TEXT,
+                    command_id TEXT
+                );
+                INSERT INTO event (session_id, ts, source, kind, result, detail)
+                VALUES (NULL, 1700000000, 'planner', 'planner_run', 'observed', 'ok');
+                CREATE TABLE command_record (
+                    command_id TEXT PRIMARY KEY,
+                    command TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    expected_json TEXT,
+                    state TEXT NOT NULL,
+                    sent_at INTEGER NOT NULL,
+                    accepted_at INTEGER,
+                    observed_at INTEGER,
+                    failed_at INTEGER,
+                    error TEXT,
+                    result_json TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;
+            """)
+
+        store.init_db(db_path, import_legacy=False)
+        assert store._db().execute("PRAGMA user_version").fetchone()[0] == 3
+        tables = {
+            row["name"]
+            for row in store._db().execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "schedule_backup" in tables
+        assert store.list_events(source="planner")["items"][0]["kind"] == "planner_run"
+
+        backup_columns = {
+            row["name"]
+            for row in store._db().execute("PRAGMA table_info(schedule_backup)")
+        }
+        assert {"backup_id", "taken_at", "tasks_json", "task_count", "restored_at"} <= backup_columns
+
     def test_session_claims_a_recent_plan(self):
         t0 = int(dt.datetime.now().timestamp())
         plan_id = store.record_plan(t0, 3600, reason="interval due", dispatched_ts=t0 - 300)
@@ -207,6 +260,30 @@ class TestPlansAndEvents:
 
     def test_session_detail_is_none_for_unknown_id(self):
         assert store.session_detail(999) is None
+
+    def test_calendar_backup_round_trips_latest_and_restore_marker(self):
+        tasks = [{
+            "start_seconds": 36000,
+            "duration_seconds": 7200,
+            "monday": True,
+            "tuesday": False,
+            "wednesday": True,
+            "thursday": False,
+            "friday": False,
+            "saturday": False,
+            "sunday": False,
+        }]
+        first = store.create_schedule_backup(tasks, reason="smart_transition", taken_at=100)
+        store.create_schedule_backup([], reason="manual", taken_at=200)
+        assert first["task_count"] == 1
+        assert first["tasks"] == tasks
+        assert store.get_schedule_backup(first["backup_id"]) == first
+        latest = store.latest_schedule_backup()
+        assert latest["taken_at"] == 200
+        restored = store.mark_schedule_backup_restored(
+            first["backup_id"], restored_at=300
+        )
+        assert restored["restored_at"] == 300
 
 
 class TestCommandRecordsAndEvents:

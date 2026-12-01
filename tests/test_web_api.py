@@ -13,7 +13,7 @@ import bcrypt
 import pytest
 from fastapi.testclient import TestClient
 
-from automower_ble.protocol import MowerActivity, MowerState
+from automower_ble.protocol import MowerActivity, MowerState, TaskInformation
 
 # GPS fixes must carry a plausible (not future) timestamp.
 T0 = int(time.time()) - 3600
@@ -690,13 +690,486 @@ class TestCapabilitiesAndDurations:
 
 
 # ─── Schedule ─────────────────────────────────────────────────────────────────
+def _schedule_task(start=36000, duration=7200, days=(True,)):
+    enabled = list(days) + [False] * (7 - len(days))
+    return TaskInformation(
+        next_start_time=start,
+        duration_in_seconds=duration,
+        on_monday=enabled[0],
+        on_tuesday=enabled[1],
+        on_wednesday=enabled[2],
+        on_thursday=enabled[3],
+        on_friday=enabled[4],
+        on_saturday=enabled[5],
+        on_sunday=enabled[6],
+    )
+
+
+def _mock_schedule(web, initial_tasks):
+    state = list(initial_tasks)
+
+    async def command(name, **kwargs):
+        if name == "GetNumberOfTasks":
+            return len(state)
+        return None
+
+    async def get_task(index):
+        return state[index] if 0 <= index < len(state) else None
+
+    async def set_schedule(tasks):
+        state[:] = list(tasks)
+
+    web._mower.command.side_effect = command
+    web._mower.get_task.side_effect = get_task
+    web._mower.set_schedule.side_effect = set_schedule
+    return state
+
+
 class TestSchedule:
+    def test_backup_reads_and_persists_exact_calendar(
+        self, connected_client, web
+    ):
+        _mock_schedule(web, [_schedule_task()])
+        created = connected_client.post("/api/schedule/backup")
+        assert created.status_code == 200
+        body = created.json()
+        assert body["task_count"] == 1
+        assert body["backup_id"].startswith("b-")
+
+        latest = connected_client.get("/api/schedule/backup")
+        assert latest.status_code == 200
+        assert latest.json()["backup_id"] == body["backup_id"]
+        assert latest.json()["tasks"][0]["start_seconds"] == 36000
+        assert latest.json()["tasks"][0]["duration_seconds"] == 7200
+        assert latest.json()["tasks"][0]["monday"] is True
+
+    def test_restore_writes_and_verifies_saved_calendar(self, connected_client, web):
+        original = _schedule_task(start=36000, duration=7200, days=(True, False, True))
+        state = _mock_schedule(web, [original])
+        backup = connected_client.post("/api/schedule/backup").json()
+        state[:] = []
+
+        restored = connected_client.post(
+            "/api/schedule/restore", json={"backup_id": backup["backup_id"]}
+        )
+        assert restored.status_code == 200
+        assert restored.json() == {
+            "backup_id": backup["backup_id"],
+            "verified": True,
+            "task_count": 1,
+        }
+        assert web.planner_module.schedules_match(state, [original])
+        latest = connected_client.get("/api/schedule/backup").json()
+        assert latest["restored_at"] is not None
+
+    def test_smart_transition_backs_up_stops_writes_and_verifies(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task()
+        state = _mock_schedule(web, [original])
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": False}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+        stop_calls = []
+        start_calls = []
+        clear_calls = []
+
+        async def stop():
+            stop_calls.append(True)
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "start", lambda: start_calls.append(True))
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: clear_calls.append(True))
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+
+        response = connected_client.post(
+            "/api/planner/mode", json={"target_mode": "smart"}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["mode"] == "smart"
+        assert body["verified"] is True
+        assert body["placeholder"] is True
+        assert body["backup_id"]
+        assert body["steps"] == ["backup", "stop", "write", "verify"]
+        assert cfg["enabled"] is True
+        assert stop_calls == [True]
+        assert clear_calls == [True]
+        assert start_calls == [True]
+        assert web.planner_module.is_placeholder_schedule(state)
+        backup = connected_client.get("/api/schedule/backup").json()
+        assert backup["backup_id"] == body["backup_id"]
+        assert backup["task_count"] == 1
+        events = connected_client.get("/api/events?source=planner").json()["items"]
+        assert {event["kind"] for event in events} >= {"calendar_backup", "control_mode"}
+        assert all(event["result"] == "observed" for event in events)
+
+    @pytest.mark.parametrize("failed_step", ["backup", "stop", "write", "verify"])
+    def test_smart_transition_failure_names_recoverable_step(
+        self, connected_client, web, monkeypatch, failed_step
+    ):
+        original = _schedule_task()
+        state = _mock_schedule(web, [original])
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": False}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            if failed_step == "stop":
+                raise RuntimeError("stop failed")
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+
+        if failed_step == "backup":
+            async def fail_backup(reason):
+                raise RuntimeError("backup failed")
+            monkeypatch.setattr(web, "_create_schedule_backup", fail_backup)
+        elif failed_step == "write":
+            async def fail_write(tasks):
+                raise RuntimeError("write failed")
+            monkeypatch.setattr(web._mower, "set_schedule", fail_write)
+        elif failed_step == "verify":
+            async def write_without_effect(tasks):
+                return None
+            monkeypatch.setattr(web._mower, "set_schedule", write_without_effect)
+
+        response = connected_client.post(
+            "/api/planner/mode", json={"target_mode": "smart"}
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == failed_step
+        assert cfg["enabled"] is False
+        if failed_step in {"write", "verify"}:
+            assert response.json()["detail"]["backup_id"]
+        assert web.planner_module.schedules_match(state, [original]) or failed_step in {
+            "write",
+            "verify",
+        }
+
+    def test_classic_transition_restores_and_verifies_saved_calendar(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task(days=(True, False, True))
+        state = _mock_schedule(web, [original])
+        backup = connected_client.post("/api/schedule/backup").json()
+        state[:] = web.planner_module.placeholder_schedule()
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+        stop_calls = []
+        start_calls = []
+
+        async def stop():
+            stop_calls.append(True)
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "start", lambda: start_calls.append(True))
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+
+        response = connected_client.post(
+            "/api/planner/mode",
+            json={
+                "target_mode": "classic",
+                "restore_calendar": True,
+                "backup_id": backup["backup_id"],
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["mode"] == "classic"
+        assert body["placeholder"] is False
+        assert body["steps"] == ["stop", "write", "verify"]
+        assert cfg["enabled"] is False
+        assert web.planner_module.schedules_match(state, [original])
+        assert stop_calls == [True]
+        assert start_calls == []
+
+    def test_classic_transition_accepts_verified_replacement_calendar(
+        self, connected_client, web, monkeypatch
+    ):
+        state = _mock_schedule(web, web.planner_module.placeholder_schedule())
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            return None
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+        response = connected_client.post(
+            "/api/planner/mode",
+            json={
+                "target_mode": "classic",
+                "restore_calendar": False,
+                "tasks": [{
+                    "start_seconds": 32400,
+                    "duration_seconds": 5400,
+                    "monday": True,
+                    "wednesday": True,
+                    "friday": True,
+                }],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["mode"] == "classic"
+        assert response.json()["placeholder"] is False
+        assert cfg["enabled"] is False
+        assert state[0].next_start_time == 32400
+        assert state[0].on_monday and state[0].on_wednesday and state[0].on_friday
+
+    def test_classic_review_choice_keeps_placeholder_explicitly(
+        self, connected_client, web, monkeypatch
+    ):
+        state = _mock_schedule(web, web.planner_module.placeholder_schedule())
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            return None
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+        response = connected_client.post(
+            "/api/planner/mode",
+            json={"target_mode": "classic", "restore_calendar": False},
+        )
+        assert response.status_code == 200
+        assert response.json()["placeholder"] is True
+        assert cfg["enabled"] is False
+        assert web.planner_module.is_placeholder_schedule(state)
+        web._mower.set_schedule.assert_not_awaited()
+
+    def test_failed_classic_verification_restarts_smart_agent(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task()
+        state = _mock_schedule(web, [original])
+        backup = connected_client.post("/api/schedule/backup").json()
+        state[:] = web.planner_module.placeholder_schedule()
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            return None
+
+        async def write_without_effect(tasks):
+            return None
+
+        start_calls = []
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "start", lambda: start_calls.append(True))
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+        monkeypatch.setattr(web._mower, "set_schedule", write_without_effect)
+
+        response = connected_client.post(
+            "/api/planner/mode",
+            json={
+                "target_mode": "classic",
+                "restore_calendar": True,
+                "backup_id": backup["backup_id"],
+            },
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == "verify"
+        assert cfg["enabled"] is True
+        assert start_calls == [True]
+        assert web.planner_module.is_placeholder_schedule(state)
+
+    def test_restore_reports_unverified_calendar(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task()
+        state = _mock_schedule(web, [original])
+        backup = connected_client.post("/api/schedule/backup").json()
+        state[:] = []
+
+        async def write_without_effect(tasks):
+            return None
+
+        monkeypatch.setattr(web._mower, "set_schedule", write_without_effect)
+        restored = connected_client.post(
+            "/api/schedule/restore", json={"backup_id": backup["backup_id"]}
+        )
+        assert restored.status_code == 200
+        assert restored.json()["verified"] is False
+        assert restored.json()["task_count"] == 0
+
+    def test_restore_is_blocked_while_smart_owns_calendar(
+        self, connected_client, web, monkeypatch
+    ):
+        _mock_schedule(web, [_schedule_task()])
+        backup = connected_client.post("/api/schedule/backup").json()
+        monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": True})
+        response = connected_client.post(
+            "/api/schedule/restore", json={"backup_id": backup["backup_id"]}
+        )
+        assert response.status_code == 409
+
+    def test_planner_config_enable_uses_safe_calendar_transition(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task()
+        state = _mock_schedule(web, [original])
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": False}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            return None
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "start", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+
+        response = connected_client.post("/api/planner/config", json={"enabled": True})
+        assert response.status_code == 200
+        assert response.json()["enabled"] is True
+        assert response.json()["transition"]["verified"] is True
+        assert cfg["enabled"] is True
+        assert web.planner_module.is_placeholder_schedule(state)
+        assert connected_client.get("/api/schedule/backup").json()["task_count"] == 1
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"target_mode": "smart", "tasks": []},
+            {
+                "target_mode": "classic",
+                "restore_calendar": True,
+                "tasks": [],
+            },
+            {
+                "target_mode": "classic",
+                "restore_calendar": False,
+                "backup_id": "b-1",
+            },
+        ],
+    )
+    def test_mode_request_rejects_ambiguous_calendar_choice(
+        self, connected_client, payload
+    ):
+        response = connected_client.post("/api/planner/mode", json=payload)
+        assert response.status_code == 422
+
+    def test_planner_config_failure_keeps_previous_mode(
+        self, connected_client, web, monkeypatch
+    ):
+        original = _schedule_task()
+        _mock_schedule(web, [original])
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": False}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+
+        async def stop():
+            return None
+
+        async def fail_write(tasks):
+            raise RuntimeError("write failed")
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        monkeypatch.setattr(web.planner, "clear_sessions", lambda: None)
+        monkeypatch.setattr(web.planner, "clear_user_inhibit", lambda: None)
+        monkeypatch.setattr(web._mower, "set_schedule", fail_write)
+
+        response = connected_client.post("/api/planner/config", json={"enabled": True})
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == "write"
+        assert cfg["enabled"] is False
+        assert connected_client.get("/api/schedule/backup").status_code == 200
+
+    def test_idempotent_smart_request_verifies_existing_calendar(
+        self, connected_client, web, monkeypatch
+    ):
+        _mock_schedule(web, [_schedule_task()])
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        response = connected_client.post(
+            "/api/planner/mode", json={"target_mode": "smart"}
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == "verify"
+        assert cfg["enabled"] is True
+
+    def test_classic_transition_without_backup_fails_before_stopping(
+        self, connected_client, web, monkeypatch
+    ):
+        _mock_schedule(web, web.planner_module.placeholder_schedule())
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": True}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        stop_calls = []
+
+        async def stop():
+            stop_calls.append(True)
+
+        monkeypatch.setattr(web.planner, "stop", stop)
+        response = connected_client.post(
+            "/api/planner/mode",
+            json={"target_mode": "classic", "restore_calendar": True},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == "backup"
+        assert cfg["enabled"] is True
+        assert stop_calls == []
+
+    def test_schedule_reports_classic_and_smart_ownership(
+        self, connected_client, web, monkeypatch
+    ):
+        state = _mock_schedule(web, [_schedule_task()])
+        monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": False})
+        classic = connected_client.get("/api/schedule").json()
+        assert classic["owner"] == "classic"
+        assert classic["placeholder"] is False
+
+        state[:] = web.planner_module.placeholder_schedule()
+        monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": True})
+        smart = connected_client.get("/api/schedule").json()
+        assert smart["owner"] == "smart"
+        assert smart["placeholder"] is True
+
+    def test_calendar_backup_and_restore_missing_ids_are_404(
+        self, connected_client, web
+    ):
+        assert connected_client.get("/api/schedule/backup").status_code == 404
+        response = connected_client.post(
+            "/api/schedule/restore", json={"backup_id": "b-missing"}
+        )
+        assert response.status_code == 404
+
+    def test_backup_is_all_or_nothing_when_a_task_cannot_be_read(
+        self, connected_client, web
+    ):
+        async def command(name, **kwargs):
+            return 1 if name == "GetNumberOfTasks" else None
+
+        web._mower.command.side_effect = command
+        web._mower.get_task.return_value = None
+        response = connected_client.post("/api/schedule/backup")
+        assert response.status_code == 500
+        assert connected_client.get("/api/schedule/backup").status_code == 404
+
+    def test_backup_rejects_placeholder_without_existing_recovery(self, connected_client, web):
+        _mock_schedule(web, web.planner_module.placeholder_schedule())
+        response = connected_client.post("/api/schedule/backup")
+        assert response.status_code == 409
+        assert "placeholder" in response.json()["detail"]
+
     def test_set_schedule_blocked_in_planner_mode(self, connected_client, web, monkeypatch):
         monkeypatch.setattr(web, "planner_load_config", lambda: {"enabled": True})
         r = connected_client.post("/api/schedule", json={"tasks": []})
         assert r.status_code == 409
 
     def test_set_schedule_classic(self, connected_client, web):
+        _mock_schedule(web, [])
         payload = {
             "tasks": [
                 {
@@ -710,7 +1183,31 @@ class TestSchedule:
         r = connected_client.post("/api/schedule", json=payload)
         assert r.status_code == 200
         assert r.json()["tasks_set"] == 1
+        assert r.json()["verified"] is True
         web._mower.set_schedule.assert_awaited_once()
+
+    def test_set_schedule_reports_verification_failure(
+        self, connected_client, web, monkeypatch
+    ):
+        state = _mock_schedule(web, [])
+
+        async def write_without_effect(tasks):
+            return None
+
+        monkeypatch.setattr(web._mower, "set_schedule", write_without_effect)
+        response = connected_client.post(
+            "/api/schedule",
+            json={
+                "tasks": [{
+                    "start_seconds": 36000,
+                    "duration_seconds": 7200,
+                    "monday": True,
+                }]
+            },
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["failed_step"] == "verify"
+        assert state == []
 
     def test_get_schedule_empty(self, connected_client):
         body = connected_client.get("/api/schedule").json()

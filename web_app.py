@@ -306,14 +306,15 @@ def _save_reconnect_state() -> None:
     ))
 
 
-def _log_event(kind: str, detail: str = "") -> None:
-    """
-    Append a timeline event, never letting a bookkeeping failure break the
-    command that triggered it.  The write is a single indexed INSERT, so it is
-    safe to call directly from the event loop.
-    """
+def _log_event(
+    kind: str,
+    detail: str = "",
+    source: str = "mower",
+    result: str = "observed",
+) -> None:
+    """Append a timeline event without letting bookkeeping break its caller."""
     try:
-        store.record_event(kind, detail)
+        store.record_event(kind, detail, source=source, result=result)
     except Exception as exc:
         logger.debug("Event log failed (ignored): %s", exc)
 
@@ -787,6 +788,40 @@ class TaskModel(BaseModel):
 
 class ScheduleRequest(BaseModel):
     tasks: list[TaskModel]
+
+
+class ScheduleRestoreRequest(BaseModel):
+    backup_id: str = Field(min_length=1)
+
+
+class ControlModeRequest(BaseModel):
+    target_mode: Literal["smart", "classic"]
+    restore_calendar: bool = True
+    backup_id: Optional[str] = None
+    tasks: Optional[list[TaskModel]] = None
+
+
+class CalendarTransitionError(RuntimeError):
+    def __init__(
+        self,
+        failed_step: str,
+        error: object,
+        backup_id: Optional[str] = None,
+        recoverable: bool = True,
+    ) -> None:
+        self.failed_step = failed_step
+        self.backup_id = backup_id
+        self.recoverable = recoverable
+        detail = error.detail if isinstance(error, HTTPException) else str(error)
+        super().__init__(str(detail))
+
+    def public_detail(self) -> dict:
+        return {
+            "failed_step": self.failed_step,
+            "recoverable": self.recoverable,
+            "backup_id": self.backup_id,
+            "error": str(self),
+        }
 
 
 class MowRequest(BaseModel):
@@ -2130,35 +2165,375 @@ async def get_events(
 
 
 # ─── Schedule ─────────────────────────────────────────────────────────────────
+async def _read_schedule_tasks() -> list[TaskInformation]:
+    _require_connection()
+    count = await _mower.command("GetNumberOfTasks")
+    if count is None:
+        raise RuntimeError("Failed to get task count from mower")
+    tasks = []
+    for index in range(int(count)):
+        task = await _mower.get_task(index)
+        if task is None:
+            raise RuntimeError(f"Failed to read task {index} from mower")
+        tasks.append(task)
+    return tasks
+
+
+def _task_object(task: dict) -> TaskInformation:
+    return TaskInformation(
+        next_start_time=int(task["start_seconds"]),
+        duration_in_seconds=int(task["duration_seconds"]),
+        on_monday=bool(task.get("monday")),
+        on_tuesday=bool(task.get("tuesday")),
+        on_wednesday=bool(task.get("wednesday")),
+        on_thursday=bool(task.get("thursday")),
+        on_friday=bool(task.get("friday")),
+        on_saturday=bool(task.get("saturday")),
+        on_sunday=bool(task.get("sunday")),
+    )
+
+
+def _task_public(task: TaskInformation, index: Optional[int] = None) -> dict:
+    data = {
+        "start_seconds": int(task.next_start_time),
+        "start_time": _seconds_to_hhmm(task.next_start_time),
+        "duration_seconds": int(task.duration_in_seconds),
+        "duration_str": _seconds_to_duration_str(task.duration_in_seconds),
+        "monday": bool(task.on_monday),
+        "tuesday": bool(task.on_tuesday),
+        "wednesday": bool(task.on_wednesday),
+        "thursday": bool(task.on_thursday),
+        "friday": bool(task.on_friday),
+        "saturday": bool(task.on_saturday),
+        "sunday": bool(task.on_sunday),
+    }
+    if index is not None:
+        data["task_id"] = index
+    return data
+
+
+def _backup_public(backup: dict) -> dict:
+    return {
+        "backup_id": backup["backup_id"],
+        "taken_at": _epoch_iso(backup["taken_at"]),
+        "reason": backup["reason"],
+        "task_count": int(backup["task_count"]),
+        "tasks": backup["tasks"],
+        "restored_at": _epoch_iso(backup.get("restored_at")),
+    }
+
+
+async def _create_schedule_backup(reason: str) -> dict:
+    try:
+        tasks = await _read_schedule_tasks()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f"Failed to read calendar: {exc}") from exc
+    if planner_module.is_placeholder_schedule(tasks):
+        latest = await asyncio.to_thread(store.latest_schedule_backup)
+        if latest is not None:
+            return latest
+        raise HTTPException(409, "Cannot back up the planner placeholder calendar")
+    serialised = [_task_public(task) for task in tasks]
+    backup = await asyncio.to_thread(
+        store.create_schedule_backup, serialised, reason
+    )
+    _log_event(
+        "calendar_backup",
+        f"Saved {backup['task_count']} task(s) as {backup['backup_id']}",
+        source="planner",
+    )
+    return backup
+
+
 @app.get("/api/schedule")
 async def get_schedule():
-    """Read the full mowing schedule (all tasks) from the mower."""
-    _require_connection()
-    num = await _mower.command("GetNumberOfTasks")
-    if num is None:
-        raise HTTPException(500, "Failed to get task count from mower")
+    """Read the firmware schedule and expose who currently owns it."""
+    try:
+        tasks = await _read_schedule_tasks()
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    cfg = planner_load_config()
+    return {
+        "task_count": len(tasks),
+        "tasks": [_task_public(task, index) for index, task in enumerate(tasks)],
+        "owner": "smart" if cfg.get("enabled") else "classic",
+        "placeholder": planner_module.is_placeholder_schedule(tasks),
+    }
 
-    tasks = []
-    for i in range(num):
-        task = await _mower.get_task(i)
-        if task is not None:
-            tasks.append(
-                {
-                    "task_id": i,
-                    "start_seconds": task.next_start_time,
-                    "start_time": _seconds_to_hhmm(task.next_start_time),
-                    "duration_seconds": task.duration_in_seconds,
-                    "duration_str": _seconds_to_duration_str(task.duration_in_seconds),
-                    "monday": bool(task.on_monday),
-                    "tuesday": bool(task.on_tuesday),
-                    "wednesday": bool(task.on_wednesday),
-                    "thursday": bool(task.on_thursday),
-                    "friday": bool(task.on_friday),
-                    "saturday": bool(task.on_saturday),
-                    "sunday": bool(task.on_sunday),
-                }
+
+@app.post("/api/schedule/backup")
+async def create_schedule_backup():
+    backup = await _create_schedule_backup("manual")
+    return _backup_public(backup)
+
+
+@app.get("/api/schedule/backup")
+async def get_schedule_backup():
+    backup = await asyncio.to_thread(store.latest_schedule_backup)
+    if backup is None:
+        raise HTTPException(404, "No calendar backup is available")
+    return _backup_public(backup)
+
+
+async def _restore_schedule_backup(backup_id: str) -> dict:
+    _require_connection()
+    backup = await asyncio.to_thread(store.get_schedule_backup, backup_id)
+    if backup is None:
+        raise HTTPException(404, f"No calendar backup with id {backup_id}")
+    expected = [_task_object(task) for task in backup["tasks"]]
+    try:
+        await _mower.set_schedule(expected)
+    except Exception as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "failed_step": "write",
+                "recoverable": True,
+                "backup_id": backup_id,
+                "error": str(exc),
+            },
+        ) from exc
+
+    try:
+        actual = await _read_schedule_tasks()
+    except Exception as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "failed_step": "verify",
+                "recoverable": True,
+                "backup_id": backup_id,
+                "error": str(exc),
+            },
+        ) from exc
+    verified = planner_module.schedules_match(actual, expected)
+    if verified:
+        await asyncio.to_thread(store.mark_schedule_backup_restored, backup_id)
+        _log_event(
+            "calendar_restore",
+            f"Calendar backup {backup_id} restored and verified",
+            source="planner",
+        )
+    else:
+        _log_event(
+            "calendar_restore",
+            "Calendar read-back did not match the saved backup",
+            source="planner",
+            result="failed",
+        )
+    return {
+        "backup_id": backup_id,
+        "verified": verified,
+        "task_count": len(actual),
+    }
+
+
+@app.post("/api/schedule/restore")
+async def restore_schedule(req: ScheduleRestoreRequest):
+    if planner_load_config().get("enabled"):
+        raise HTTPException(
+            409,
+            "Restore the saved calendar by switching out of Smart mode first.",
+        )
+    return await _restore_schedule_backup(req.backup_id)
+
+
+async def _stop_planner_for_calendar_transition() -> None:
+    await planner.stop()
+    planner.clear_sessions()
+    planner.clear_user_inhibit()
+
+
+async def _transition_control_mode(
+    target_mode: str,
+    *,
+    restore_calendar: bool = True,
+    backup_id: Optional[str] = None,
+    replacement_tasks: Optional[list[TaskModel]] = None,
+) -> dict:
+    """Atomically change calendar ownership and only then persist the mode."""
+    cfg = {**PLANNER_DEFAULT_CONFIG, **planner_load_config()}
+    current_mode = "smart" if cfg.get("enabled") else "classic"
+    target_smart = target_mode == "smart"
+
+    if target_mode == current_mode:
+        try:
+            actual = await _read_schedule_tasks()
+        except Exception as exc:
+            raise CalendarTransitionError("verify", exc, backup_id) from exc
+        placeholder = planner_module.is_placeholder_schedule(actual)
+        if target_smart and not placeholder:
+            raise CalendarTransitionError(
+                "verify",
+                "Smart mode is enabled but the firmware calendar is not the placeholder",
+                backup_id,
             )
-    return {"task_count": num, "tasks": tasks}
+        if target_smart:
+            await _apply_planner_enabled(True)
+        else:
+            await _apply_planner_enabled(False)
+        return {
+            "status": "ok",
+            "mode": target_mode,
+            "verified": True,
+            "backup_id": backup_id,
+            "placeholder": placeholder,
+            "steps": [],
+        }
+
+    if target_smart:
+        backup = None
+        try:
+            backup = await _create_schedule_backup("smart_transition")
+        except Exception as exc:
+            raise CalendarTransitionError("backup", exc) from exc
+        backup_id = backup["backup_id"]
+
+        try:
+            await _stop_planner_for_calendar_transition()
+        except Exception as exc:
+            raise CalendarTransitionError("stop", exc, backup_id) from exc
+
+        expected = planner_module.placeholder_schedule()
+        try:
+            await _mower.set_schedule(expected)
+        except Exception as exc:
+            raise CalendarTransitionError("write", exc, backup_id) from exc
+
+        try:
+            actual = await _read_schedule_tasks()
+            if not planner_module.schedules_match(actual, expected):
+                raise RuntimeError("Firmware calendar did not match the placeholder")
+        except Exception as exc:
+            raise CalendarTransitionError("verify", exc, backup_id) from exc
+
+        cfg["enabled"] = True
+        planner_save_config(cfg)
+        planner.start()
+        _log_event(
+            "control_mode",
+            f"Smart mode enabled and placeholder verified (backup {backup_id})",
+            source="planner",
+        )
+        return {
+            "status": "ok",
+            "mode": "smart",
+            "verified": True,
+            "backup_id": backup_id,
+            "placeholder": True,
+            "steps": ["backup", "stop", "write", "verify"],
+        }
+
+    backup = None
+    expected: list[TaskInformation]
+    if restore_calendar:
+        selected_id = backup_id
+        if selected_id:
+            backup = await asyncio.to_thread(store.get_schedule_backup, selected_id)
+        else:
+            backup = await asyncio.to_thread(store.latest_schedule_backup)
+        if backup is None:
+            raise CalendarTransitionError(
+                "backup",
+                "No recoverable calendar backup is available",
+            )
+        backup_id = backup["backup_id"]
+        expected = [_task_object(task) for task in backup["tasks"]]
+    elif replacement_tasks is not None:
+        expected = [
+            TaskInformation(
+                next_start_time=task.start_seconds,
+                duration_in_seconds=task.duration_seconds,
+                on_monday=task.monday,
+                on_tuesday=task.tuesday,
+                on_wednesday=task.wednesday,
+                on_thursday=task.thursday,
+                on_friday=task.friday,
+                on_saturday=task.saturday,
+                on_sunday=task.sunday,
+            )
+            for task in replacement_tasks
+        ]
+    else:
+        try:
+            expected = await _read_schedule_tasks()
+        except Exception as exc:
+            raise CalendarTransitionError("backup", exc, backup_id) from exc
+
+    try:
+        await _stop_planner_for_calendar_transition()
+    except Exception as exc:
+        await _apply_planner_enabled(True)
+        raise CalendarTransitionError("stop", exc, backup_id) from exc
+
+    try:
+        if restore_calendar or replacement_tasks is not None:
+            await _mower.set_schedule(expected)
+    except Exception as exc:
+        await _apply_planner_enabled(True)
+        raise CalendarTransitionError("write", exc, backup_id) from exc
+
+    try:
+        actual = await _read_schedule_tasks()
+        if not planner_module.schedules_match(actual, expected):
+            raise RuntimeError("Firmware calendar verification failed")
+    except Exception as exc:
+        await _apply_planner_enabled(True)
+        raise CalendarTransitionError("verify", exc, backup_id) from exc
+
+    if backup is not None:
+        await asyncio.to_thread(store.mark_schedule_backup_restored, backup["backup_id"])
+    cfg["enabled"] = False
+    planner_save_config(cfg)
+    _log_event(
+        "control_mode",
+        "Classic mode enabled and firmware calendar verified",
+        source="planner",
+    )
+    return {
+        "status": "ok",
+        "mode": "classic",
+        "verified": True,
+        "backup_id": backup_id,
+        "placeholder": planner_module.is_placeholder_schedule(actual),
+        "steps": ["stop", "write", "verify"],
+    }
+
+
+@app.post("/api/planner/mode")
+async def switch_control_mode(req: ControlModeRequest):
+    if req.target_mode == "smart" and (req.tasks is not None or req.backup_id):
+        raise HTTPException(
+            422,
+            "Smart mode uses an automatic calendar backup, not replacement tasks",
+        )
+    if req.target_mode == "classic" and req.restore_calendar and req.tasks is not None:
+        raise HTTPException(
+            422,
+            "Choose either a saved backup or replacement tasks, not both",
+        )
+    if req.target_mode == "classic" and not req.restore_calendar and req.backup_id:
+        raise HTTPException(
+            422,
+            "A backup id requires restore_calendar=true",
+        )
+    try:
+        return await _transition_control_mode(
+            req.target_mode,
+            restore_calendar=req.restore_calendar,
+            backup_id=req.backup_id,
+            replacement_tasks=req.tasks,
+        )
+    except CalendarTransitionError as exc:
+        _log_event(
+            "control_mode",
+            f"Mode switch failed at {exc.failed_step}: {exc}",
+            source="planner",
+            result="failed",
+        )
+        raise HTTPException(409, detail=exc.public_detail()) from exc
 
 
 @app.post("/api/schedule")
@@ -2175,8 +2550,6 @@ async def set_schedule(schedule: ScheduleRequest):
             "Schedule is managed by the planner — disable the planner first.",
         )
 
-    from automower_ble.protocol import TaskInformation
-
     task_objects = [
         TaskInformation(
             next_start_time=t.start_seconds,
@@ -2191,8 +2564,47 @@ async def set_schedule(schedule: ScheduleRequest):
         )
         for t in schedule.tasks
     ]
-    await _mower.set_schedule(task_objects)
-    return {"status": "ok", "tasks_set": len(schedule.tasks)}
+    try:
+        await _mower.set_schedule(task_objects)
+    except Exception as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "failed_step": "write",
+                "recoverable": True,
+                "backup_id": None,
+                "error": str(exc),
+            },
+        ) from exc
+    try:
+        actual = await _read_schedule_tasks()
+    except Exception as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "failed_step": "verify",
+                "recoverable": True,
+                "backup_id": None,
+                "error": str(exc),
+            },
+        ) from exc
+    if not planner_module.schedules_match(actual, task_objects):
+        raise HTTPException(
+            409,
+            detail={
+                "failed_step": "verify",
+                "recoverable": True,
+                "backup_id": None,
+                "error": "Firmware calendar did not match the submitted tasks",
+            },
+        )
+    return {
+        "status": "ok",
+        "tasks_set": len(schedule.tasks),
+        "verified": True,
+        "owner": "classic",
+        "placeholder": False,
+    }
 
 
 # ─── Messages ─────────────────────────────────────────────────────────────────
@@ -2338,22 +2750,43 @@ async def get_planner_config():
 
 @app.post("/api/planner/config")
 async def set_planner_config(req: PlannerConfigRequest):
-    """Save planner configuration and restart the background agent if needed."""
+    """Save config and route control-mode changes through calendar ownership."""
     existing = planner_load_config()
     cfg = req.model_dump()
-    # Convert WindowModel objects to plain dicts
     cfg["available_windows"] = [w.model_dump() for w in req.available_windows]
-    # Preserve persisted runtime state
     cfg["last_plan_time"] = existing.get("last_plan_time")
     cfg["last_plan_result"] = existing.get("last_plan_result")
-    # Winter state is owned by the /api/winter endpoints, not by this form.
     for key in ("winter_mode", "winter_since", "winter_snooze_until"):
         cfg[key] = existing.get(key, PLANNER_DEFAULT_CONFIG[key])
+
+    target_enabled = bool(cfg["enabled"])
+    current_enabled = bool(existing.get("enabled"))
+    if target_enabled == current_enabled:
+        planner_save_config(cfg)
+        await _apply_planner_enabled(target_enabled)
+        return {"status": "ok", "enabled": target_enabled}
+
+    # Persist all non-mode edits while the old owner is still authoritative.
+    cfg["enabled"] = current_enabled
     planner_save_config(cfg)
-
-    await _apply_planner_enabled(cfg["enabled"])
-
-    return {"status": "ok", "enabled": cfg["enabled"]}
+    try:
+        transition = await _transition_control_mode(
+            "smart" if target_enabled else "classic",
+            restore_calendar=False,
+        )
+    except CalendarTransitionError as exc:
+        _log_event(
+            "control_mode",
+            f"Planner config mode switch failed at {exc.failed_step}: {exc}",
+            source="planner",
+            result="failed",
+        )
+        raise HTTPException(409, detail=exc.public_detail()) from exc
+    return {
+        "status": "ok",
+        "enabled": target_enabled,
+        "transition": transition,
+    }
 
 
 async def _apply_planner_enabled(enabled: bool) -> None:
@@ -3017,10 +3450,23 @@ async def _ha_run_command(name: str, args: dict) -> str:
 
 
 async def _ha_set_planner_enabled(enabled: bool) -> None:
-    cfg = planner_load_config()
-    cfg["enabled"] = enabled
-    planner_save_config(cfg)
-    await _apply_planner_enabled(enabled)
+    current = bool(planner_load_config().get("enabled"))
+    if current == enabled:
+        await _apply_planner_enabled(enabled)
+        return
+    try:
+        await _transition_control_mode(
+            "smart" if enabled else "classic",
+            restore_calendar=not enabled,
+        )
+    except CalendarTransitionError as exc:
+        _log_event(
+            "control_mode",
+            f"Home Assistant mode switch failed at {exc.failed_step}: {exc}",
+            source="planner",
+            result="failed",
+        )
+        raise RuntimeError(str(exc)) from exc
 
 
 def _ha_set_watchdog_enabled(enabled: bool) -> None:

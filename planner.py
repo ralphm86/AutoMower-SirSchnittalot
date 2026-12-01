@@ -42,6 +42,53 @@ _PLACEHOLDER_TASK = TaskInformation(
     on_monday=True, on_tuesday=False, on_wednesday=False,
     on_thursday=False, on_friday=False, on_saturday=False, on_sunday=False,
 )
+_TASK_DAY_FIELDS = (
+    "on_monday", "on_tuesday", "on_wednesday", "on_thursday",
+    "on_friday", "on_saturday", "on_sunday",
+)
+
+
+def placeholder_schedule() -> list[TaskInformation]:
+    """Return a fresh task list for the harmless firmware placeholder."""
+    task = _PLACEHOLDER_TASK
+    return [TaskInformation(
+        next_start_time=task.next_start_time,
+        duration_in_seconds=task.duration_in_seconds,
+        **{field: getattr(task, field) for field in _TASK_DAY_FIELDS},
+    )]
+
+
+def task_to_dict(task: TaskInformation) -> dict:
+    return {
+        "start_seconds": int(task.next_start_time),
+        "duration_seconds": int(task.duration_in_seconds),
+        "monday": bool(task.on_monday),
+        "tuesday": bool(task.on_tuesday),
+        "wednesday": bool(task.on_wednesday),
+        "thursday": bool(task.on_thursday),
+        "friday": bool(task.on_friday),
+        "saturday": bool(task.on_saturday),
+        "sunday": bool(task.on_sunday),
+    }
+
+
+def tasks_match(left: TaskInformation, right: TaskInformation) -> bool:
+    return (
+        left.next_start_time == right.next_start_time
+        and left.duration_in_seconds == right.duration_in_seconds
+        and all(getattr(left, field) == getattr(right, field) for field in _TASK_DAY_FIELDS)
+    )
+
+
+def schedules_match(left: list[TaskInformation], right: list[TaskInformation]) -> bool:
+    return len(left) == len(right) and all(
+        tasks_match(actual, expected) for actual, expected in zip(left, right)
+    )
+
+
+def is_placeholder_schedule(tasks: list[TaskInformation]) -> bool:
+    return schedules_match(tasks, placeholder_schedule())
+
 
 DAY_NAMES = [
     "Monday", "Tuesday", "Wednesday", "Thursday",
@@ -1786,23 +1833,30 @@ class PlannerAgent:
         return min(future, key=lambda s: s["start_dt"])
 
     async def _install_placeholder_if_needed(self, mower) -> None:
-        """
-        Ensure the mower's firmware scheduler holds exactly the placeholder task.
-        Only writes if the current task list differs, avoiding unnecessary BLE traffic.
-        """
+        """Back up an unknown user calendar before writing the placeholder."""
         try:
-            num = await mower.command("GetNumberOfTasks")
-            if num == 1:
-                existing = await mower.get_task(0)
-                if (existing
-                        and existing.next_start_time == _PLACEHOLDER_TASK.next_start_time
-                        and existing.duration_in_seconds == _PLACEHOLDER_TASK.duration_in_seconds
-                        and existing.on_monday == _PLACEHOLDER_TASK.on_monday):
-                    return  # already correct
-            await mower.set_schedule([_PLACEHOLDER_TASK])
-            logger.info("Planner: placeholder task installed in mower scheduler")
+            existing = await mower.get_all_tasks()
+            if is_placeholder_schedule(existing):
+                return
+            backup = await asyncio.to_thread(store.latest_schedule_backup)
+            if backup is None:
+                backup = await asyncio.to_thread(
+                    store.create_schedule_backup,
+                    [task_to_dict(task) for task in existing],
+                    "smart_start_recovery",
+                )
+                _log_event(
+                    "calendar_backup",
+                    f"Legacy Smart startup preserved {backup['task_count']} task(s)",
+                )
+            expected = placeholder_schedule()
+            await mower.set_schedule(expected)
+            actual = await mower.get_all_tasks()
+            if not schedules_match(actual, expected):
+                raise RuntimeError("Firmware did not retain the placeholder calendar")
+            logger.info("Planner: placeholder task installed and verified in mower scheduler")
         except Exception as e:
-            logger.warning("Planner: could not install placeholder task: %s", e)
+            logger.warning("Planner: could not safely install placeholder task: %s", e)
 
     async def _session_executor_loop(self) -> None:
         """

@@ -42,7 +42,7 @@ from automower_ble.protocol import MowerActivity
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path("automower.db")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # A session is considered finished once the mower has not been MOWING for this
 # long.  It must comfortably exceed a full recharge so that a mow → charge → mow
@@ -156,6 +156,17 @@ CREATE INDEX IF NOT EXISTS idx_command_pending
     ON command_record(state, sent_at);
 CREATE INDEX IF NOT EXISTS idx_command_idempotency
     ON command_record(idempotency_key, state);
+
+CREATE TABLE IF NOT EXISTS schedule_backup (
+    backup_id   TEXT PRIMARY KEY,
+    taken_at    INTEGER NOT NULL,
+    reason      TEXT NOT NULL,
+    task_count  INTEGER NOT NULL,
+    tasks_json  TEXT NOT NULL,
+    restored_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_backup_taken
+    ON schedule_backup(taken_at);
 """
 
 
@@ -196,6 +207,19 @@ def _migrate_db(current_version: int) -> None:
                 ON command_record(idempotency_key, state);
             CREATE INDEX IF NOT EXISTS idx_event_source_ts
                 ON event(source, ts);
+        """)
+    if current_version < 3:
+        _db().executescript("""
+            CREATE TABLE IF NOT EXISTS schedule_backup (
+                backup_id   TEXT PRIMARY KEY,
+                taken_at    INTEGER NOT NULL,
+                reason      TEXT NOT NULL,
+                task_count  INTEGER NOT NULL,
+                tasks_json  TEXT NOT NULL,
+                restored_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_schedule_backup_taken
+                ON schedule_backup(taken_at);
         """)
 
     if current_version > SCHEMA_VERSION:
@@ -473,6 +497,74 @@ def expire_pending_commands(timeout_s: int, now_ts: Optional[int] = None) -> int
         )
         _db().commit()
         return len(rows)
+
+
+# ─── Schedule backups ────────────────────────────────────────────────────────
+def create_schedule_backup(
+    tasks: list[dict],
+    reason: str = "manual",
+    taken_at: Optional[int] = None,
+) -> dict:
+    """Persist an exact firmware calendar copy for later recovery."""
+    taken_at = int(dt.datetime.now().timestamp()) if taken_at is None else taken_at
+    backup_id = f"b-{secrets.token_hex(6)}"
+    with _lock:
+        _db().execute(
+            "INSERT INTO schedule_backup "
+            "(backup_id, taken_at, reason, task_count, tasks_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                backup_id,
+                taken_at,
+                reason,
+                len(tasks),
+                json.dumps(tasks, sort_keys=True, separators=(",", ":")),
+            ),
+        )
+        _db().commit()
+        return get_schedule_backup(backup_id)
+
+
+def _schedule_backup_from_row(row: Optional[sqlite3.Row]) -> Optional[dict]:
+    if row is None:
+        return None
+    backup = dict(row)
+    backup["tasks"] = _decode_json(backup.pop("tasks_json", None), [])
+    return backup
+
+
+def get_schedule_backup(backup_id: str) -> Optional[dict]:
+    with _lock:
+        return _schedule_backup_from_row(
+            _db().execute(
+                "SELECT * FROM schedule_backup WHERE backup_id = ?", (backup_id,)
+            ).fetchone()
+        )
+
+
+def latest_schedule_backup() -> Optional[dict]:
+    with _lock:
+        return _schedule_backup_from_row(
+            _db().execute(
+                "SELECT * FROM schedule_backup ORDER BY taken_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        )
+
+
+def mark_schedule_backup_restored(
+    backup_id: str,
+    restored_at: Optional[int] = None,
+) -> Optional[dict]:
+    restored_at = (
+        int(dt.datetime.now().timestamp()) if restored_at is None else restored_at
+    )
+    with _lock:
+        _db().execute(
+            "UPDATE schedule_backup SET restored_at = ? WHERE backup_id = ?",
+            (restored_at, backup_id),
+        )
+        _db().commit()
+    return get_schedule_backup(backup_id)
 
 
 # ─── Session lifecycle ────────────────────────────────────────────────────────
