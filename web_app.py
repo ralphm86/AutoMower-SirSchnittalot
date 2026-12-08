@@ -646,19 +646,22 @@ planner.set_mower_provider(lambda: _mower)
 
 def _learned_cycle_data() -> Optional[dict]:
     """
-    Derive avg_mow_h / avg_chg_h from the observed battery discharge/charge
-    rates in the stored samples.  Returns None when there is not enough sample
-    history to compute reliable rates.
+    Derive average mowing, searching, and charging phases from recent samples.
+    Returns None until battery rates and a complete search cycle are observed.
     """
-    rates = _analyse_samples(store.recent_samples(_MAX_SAMPLES))
+    samples = store.recent_samples(_MAX_SAMPLES)
+    rates = _analyse_samples(samples)
     dr = rates["discharge_rate_pct_per_h"]
     cr = rates["charge_rate_pct_per_h"]
     th = rates["return_threshold_pct"]
-    if dr and cr and th is not None:
+    search_h = rates["avg_search_h"]
+    if dr and cr and th is not None and search_h is not None:
         usable = 100.0 - th
         return {
             "avg_mow_h": usable / dr,
+            "avg_search_h": search_h,
             "avg_chg_h": usable / cr,
+            "observation_count": rates["search_cycle_count"],
         }
     return None
 
@@ -1351,16 +1354,18 @@ async def command_reset_blade_usage():
 # ─── Runtime estimation helpers ───────────────────────────────────────────────
 _MIN_SEG_SAMPLES = 3      # minimum samples to qualify a segment
 _MIN_SEG_MINUTES = 3.0    # minimum segment duration (minutes)
+_RECENT_CYCLE_COUNT = 5
 
 
 def _analyse_samples(samples: list[dict]) -> dict:
     """
-    Segment samples into completed mowing / charging runs and derive rates.
-    The last (possibly ongoing) segment is always skipped.
+    Derive battery rates from completed runs and search time from full cycles.
+    The active segment is excluded from rates but can confirm an outing ended.
     """
     discharge_rates: list[float] = []
     charge_rates: list[float] = []
     return_thresholds: list[float] = []
+    search_cycle_durations: list[float] = []
 
     if len(samples) < 2:
         return {
@@ -1369,6 +1374,8 @@ def _analyse_samples(samples: list[dict]) -> dict:
             "return_threshold_pct": None,
             "mow_segment_count": 0,
             "charge_segment_count": 0,
+            "avg_search_h": None,
+            "search_cycle_count": 0,
         }
 
     # Build completed segments (skip last ongoing one)
@@ -1378,7 +1385,30 @@ def _analyse_samples(samples: list[dict]) -> dict:
         if samples[i]["activity"] != samples[seg_start]["activity"]:
             segments.append((samples[seg_start]["activity"], samples[seg_start:i]))
             seg_start = i
-    # samples[seg_start:] is the current segment — intentionally skipped
+    # Keep the active segment out of rates, but use its activity as a cycle boundary.
+
+    observed_segments = [*segments, (samples[seg_start]["activity"], samples[seg_start:])]
+    cycle_activities = (
+        MowerActivity.MOWING.value,
+        MowerActivity.GOING_HOME.value,
+        MowerActivity.CHARGING.value,
+        MowerActivity.GOING_OUT.value,
+        MowerActivity.MOWING.value,
+    )
+    for index in range(2, len(observed_segments) - 2):
+        if tuple(
+            segment[0] for segment in observed_segments[index - 2:index + 3]
+        ) != cycle_activities:
+            continue
+        search_segments = (
+            observed_segments[index - 1][1],
+            observed_segments[index + 1][1],
+        )
+        if any(len(segment) < 2 for segment in search_segments):
+            continue
+        durations = [segment[-1]["ts"] - segment[0]["ts"] for segment in search_segments]
+        if all(duration > 0 for duration in durations):
+            search_cycle_durations.append(sum(durations))
 
     for idx, (act, seg) in enumerate(segments):
         if len(seg) < _MIN_SEG_SAMPLES:
@@ -1407,13 +1437,11 @@ def _analyse_samples(samples: list[dict]) -> dict:
             if gain > 0:
                 charge_rates.append(gain / duration_h)
 
-    # Use only the most recent 5 segments for each rate so behaviour changes
-    # (new blades, seasonal variation) are reflected within a few cycles
-    # rather than being diluted by a long history of stale measurements.
-    _RECENCY = 5
-    recent_discharge = discharge_rates[-_RECENCY:]
-    recent_charge    = charge_rates[-_RECENCY:]
-    recent_threshold = return_thresholds[-_RECENCY:]
+    # Keep rates and phase durations responsive to recent mower behaviour.
+    recent_discharge = discharge_rates[-_RECENT_CYCLE_COUNT:]
+    recent_charge = charge_rates[-_RECENT_CYCLE_COUNT:]
+    recent_threshold = return_thresholds[-_RECENT_CYCLE_COUNT:]
+    recent_search = search_cycle_durations[-_RECENT_CYCLE_COUNT:]
 
     return {
         "discharge_rate_pct_per_h": round(sum(recent_discharge) / len(recent_discharge), 1) if recent_discharge else None,
@@ -1421,6 +1449,8 @@ def _analyse_samples(samples: list[dict]) -> dict:
         "return_threshold_pct": round(sum(recent_threshold) / len(recent_threshold), 1) if recent_threshold else None,
         "mow_segment_count": len(discharge_rates),
         "charge_segment_count": len(charge_rates),
+        "avg_search_h": sum(recent_search) / len(recent_search) / 3600 if recent_search else None,
+        "search_cycle_count": len(recent_search),
     }
 
 
@@ -1454,6 +1484,7 @@ def _compute_runtime_estimate(
         usable_pct = 100.0 - threshold
         mow_h = usable_pct / discharge_rate
         charge_h = usable_pct / charge_rate
+        other_h = rates["avg_search_h"] or 0.0
         source = "samples"
     elif stats and stats.get("numberOfChargingCycles", 0) > 0:
         n = stats["numberOfChargingCycles"]
@@ -2538,6 +2569,8 @@ def _public_planned_session(session: dict) -> dict:
         "window_s": duration_s,
         "mowing_s": int(session.get("mowing_sec", duration_s)),
         "reason": session.get("reason"),
+        "cycle_data": session.get("cycle_data"),
+        "phase_projection": session.get("phase_projection"),
     }
 
 
@@ -2599,6 +2632,9 @@ async def get_planner_status():
     days = _planner_days() if planner_active else []
     freshness = _planner_freshness(cfg, state)
     next_session = _public_planned_session(future[0]) if future else None
+    cycle_data_used = planner._cycle_data_used
+    if cycle_data_used is None and future:
+        cycle_data_used = future[0].get("cycle_data")
     return {
         "enabled": bool(cfg.get("enabled")),
         "state": state,
@@ -2617,6 +2653,7 @@ async def get_planner_status():
             ),
             "next_start_at": next_session["start_at"] if next_session else None,
         },
+        "cycle_data": cycle_data_used,
         "days": days,
         "last_log": normalised_log,
         "replan_interval_hours": cfg.get("replan_interval_hours", 6.0),

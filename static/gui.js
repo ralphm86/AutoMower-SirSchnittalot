@@ -42,7 +42,6 @@ const GUI = {
   status: null,
   planner: null,
   selectedPlanDate: null,
-  planPhaseEstimates: {},
   config: null,
   savedConfig: null,
   forecast: null,
@@ -1130,115 +1129,55 @@ function guiPlanningDayDetail(day) {
   return `<section class="card detail-panel" id="planning-day-detail" role="region" aria-labelledby="planning-day-detail-title"><div class="card-title"><h2 id="planning-day-detail-title">${guiEscape(title)}</h2></div>${reasonMarkup}<dl class="kv">${rows.join('')}</dl><div id="planning-day-phases">${guiPlanningSessionPhases(day)}</div>${guiPlanningHourlyDetails(day)}</section>`;
 }
 
-function guiPlannedSessionWindowSeconds(session) {
-  const windowSeconds = Number(session.window_s);
-  if (Number.isFinite(windowSeconds) && windowSeconds > 0) return windowSeconds;
-
-  const start = Date.parse(session.start_at || '');
-  const end = Date.parse(session.end_at || '');
-  return Number.isFinite(start) && Number.isFinite(end) && end > start
-    ? (end - start) / 1000 : null;
-}
-
-function guiPlanPhaseEstimateKey(day, session, windowSeconds) {
-  const planVersion = GUI.planner?.last_run || GUI.planner?.calculated_at || '';
-  return [planVersion, day.date, session.start_at || '', Math.round(windowSeconds)].join('|');
-}
-
 function guiPlanningSessionPhases(day) {
   const sessions = Array.isArray(day.sessions) ? day.sessions : [];
   if (!sessions.length) return '';
 
   const colors = { mowing: 'var(--green)', charging: 'var(--blue)', searching: '#c89a1a' };
   const sourceNames = {
-    samples: 'recorded samples',
+    samples: 'recent sample history',
     statistics: 'mower statistics',
-    insufficient_data: 'available history',
+    cached_samples: 'cached sample history',
+    cached_statistics: 'cached mower statistics',
+    unknown: 'planner cycle data',
   };
   const phaseRows = sessions.map((session, index) => {
-    const windowSeconds = guiPlannedSessionWindowSeconds(session);
-    const supported = Number.isFinite(windowSeconds) && windowSeconds >= 900 && windowSeconds <= 43200;
-    const key = supported ? guiPlanPhaseEstimateKey(day, session, windowSeconds) : null;
-    const estimate = key ? GUI.planPhaseEstimates[key] : null;
+    const projection = session.phase_projection;
     const heading = sessions.length > 1
       ? `<h4>Session ${index + 1} · ${guiClock(session.start_at)} – ${guiClock(session.end_at)}</h4>`
       : '';
     let content;
 
-    if (!guiMowerConnected()) {
-      content = '<p class="small muted">Connect to the mower to estimate these phases.</p>';
-    } else if (!supported) {
-      content = '<p class="small muted">A phase estimate needs a session window between 15 minutes and 12 hours.</p>';
-    } else if (!estimate || estimate.status === 'loading') {
-      content = '<p class="small muted" role="status">Estimating phases from mower history…</p>';
-    } else if (estimate.error) {
-      content = `<p class="small muted">Phase estimate unavailable: ${guiEscape(estimate.error)}</p>`;
-    } else if (!estimate.result?.projection) {
-      const source = sourceNames[estimate.result?.data_source] || estimate.result?.data_source || 'available history';
-      content = `<p class="small muted">Not enough observed data for a phase estimate. Source: ${guiEscape(source)}.</p>`;
+    if (!projection || !Array.isArray(projection.segments)) {
+      content = '<p class="small muted">Not enough complete cycle data to project phases.</p>';
     } else {
-      const result = estimate.result;
-      const projection = result.projection;
-      const segments = Array.isArray(projection.segments) ? projection.segments : [];
-      const durationSeconds = Number(projection.duration_hours || windowSeconds / 3600) * 3600;
+      const segments = projection.segments;
+      const durationSeconds = Math.max(1, Number(projection.duration_s) || 0);
+      const totals = { mowing: 0, charging: 0, searching: 0 };
+      segments.forEach(segment => {
+        if (Object.hasOwn(totals, segment.kind)) {
+          totals[segment.kind] += Math.max(0, Number(segment.duration_s) || 0);
+        }
+      });
       const phaseDescription = segments
         .map(segment => `${segment.kind} ${guiDuration(segment.duration_s)}`)
         .join(', ');
       const timeline = segments.length
         ? `<div class="timeline plan-phase-timeline" role="img" aria-label="Estimated phases: ${guiEscape(phaseDescription)}">${segments.map(segment => `<span style="width:${Math.max(0, Number(segment.duration_s) / Math.max(1, durationSeconds) * 100)}%;background:${colors[segment.kind] || '#6b756f'}" title="${guiEscape(segment.kind)} ${guiDuration(segment.duration_s)}"></span>`).join('')}</div>`
         : '<p class="small muted">No phase timeline is available.</p>';
-      const samples = Number(result.sample_count || 0);
-      const evidence = `Estimate from ${sourceNames[result.data_source] || result.data_source || 'mower history'}${samples ? ` · ${samples} sample${samples === 1 ? '' : 's'}` : ''}. Actual phase timing may vary.`;
-      const hours = value => Number.isFinite(Number(value)) ? `${Number(value).toFixed(2)} h` : '—';
-      const stops = Number.isFinite(Number(projection.estimated_charge_stops))
-        ? String(Number(projection.estimated_charge_stops)) : '—';
-      content = `<div class="metrics plan-phase-metrics"><div class="metric"><h3>Estimated mowing</h3><strong>${hours(projection.estimated_mowing_hours)}</strong></div><div class="metric"><h3>Charging</h3><strong>${hours(projection.estimated_charging_hours)}</strong></div><div class="metric"><h3>Searching</h3><strong>${hours(projection.estimated_searching_hours)}</strong></div><div class="metric"><h3>Charge stops</h3><strong>${guiEscape(stops)}</strong></div></div>${timeline}<div class="legend plan-phase-legend"><span><i class="phase-swatch mowing" aria-hidden="true"></i>Mowing</span><span><i class="phase-swatch charging" aria-hidden="true"></i>Charging</span><span><i class="phase-swatch searching" aria-hidden="true"></i>Searching</span></div><p class="small muted">${guiEscape(evidence)}</p>`;
+      const cycleData = session.cycle_data || {};
+      const source = sourceNames[cycleData.source || projection.source]
+        || cycleData.source || projection.source || 'planner cycle data';
+      const observations = Number(cycleData.observation_count ?? projection.observation_count ?? 0);
+      const evidence = `Planner cycle data from ${source}${observations > 0 ? ` · ${observations} observed cycle${observations === 1 ? '' : 's'}` : ''}. Actual phase timing may vary.`;
+      const stops = segments.filter(segment => segment.kind === 'charging').length;
+      content = `<div class="metrics plan-phase-metrics"><div class="metric"><h3>Estimated mowing</h3><strong>${guiEscape(guiDuration(totals.mowing))}</strong></div><div class="metric"><h3>Charging</h3><strong>${guiEscape(guiDuration(totals.charging))}</strong></div><div class="metric"><h3>Searching</h3><strong>${guiEscape(guiDuration(totals.searching))}</strong></div><div class="metric"><h3>Charge stops</h3><strong>${guiEscape(stops)}</strong></div></div>${timeline}<div class="legend plan-phase-legend"><span><i class="phase-swatch mowing" aria-hidden="true"></i>Mowing</span><span><i class="phase-swatch charging" aria-hidden="true"></i>Charging</span><span><i class="phase-swatch searching" aria-hidden="true"></i>Searching</span></div><p class="small muted">${guiEscape(evidence)}</p>`;
     }
 
     return `<div class="plan-phase-session">${heading}${content}</div>`;
   }).join('');
 
   return `<section class="plan-phase-details" aria-labelledby="planning-phase-title"><h3 id="planning-phase-title">Estimated phases</h3>${phaseRows}</section>`;
-}
-
-function guiEnsurePlanPhaseEstimates(day) {
-  const sessions = Array.isArray(day?.sessions) ? day.sessions : [];
-  if (!sessions.length || !guiMowerConnected()) return;
-
-  const pending = [];
-  sessions.forEach(session => {
-    const windowSeconds = guiPlannedSessionWindowSeconds(session);
-    if (!Number.isFinite(windowSeconds) || windowSeconds < 900 || windowSeconds > 43200) return;
-    const key = guiPlanPhaseEstimateKey(day, session, windowSeconds);
-    if (GUI.planPhaseEstimates[key]) return;
-    GUI.planPhaseEstimates[key] = { status: 'loading' };
-    pending.push({ key, windowSeconds });
-  });
-  if (!pending.length) return;
-
-  void (async () => {
-    for (const item of pending) {
-      try {
-        const durationHours = (item.windowSeconds / 3600).toFixed(4);
-        const result = await guiApi(`/api/runtime_estimate?duration_hours=${durationHours}`);
-        GUI.planPhaseEstimates[item.key] = { status: 'ready', result };
-      } catch (error) {
-        GUI.planPhaseEstimates[item.key] = {
-          status: 'error',
-          error: guiErrorDetail(error.payload || error),
-        };
-      }
-    }
-
-    const route = guiRoute();
-    if (route.view !== 'planning' || (route.sub && route.sub !== 'week')
-      || GUI.selectedPlanDate !== day.date) return;
-    const currentDay = (GUI.planner?.days || []).find(item => item.date === day.date);
-    const phaseRegion = document.getElementById('planning-day-phases');
-    if (currentDay && phaseRegion) {
-      phaseRegion.innerHTML = guiPlanningSessionPhases(currentDay);
-    }
-  })();
 }
 
 function guiPlanningWeek() {
@@ -1812,11 +1751,6 @@ function guiStubView(name, subtitle) {
 GUI.render = function renderGui(navigated = false) {
   GUI.route = guiRoute();
   const route = GUI.route;
-  if (route.view === 'planning' && (!route.sub || route.sub === 'week')
-    && guiIsSmart() && GUI.winter?.winter_mode !== true) {
-    const selectedDay = guiPlanningSelectedDay(GUI.planner?.days || []);
-    guiEnsurePlanPhaseEstimates(selectedDay);
-  }
   if (route.view !== 'settings') GUI.drafts.pin = '';
   document.querySelectorAll('#nav a[data-view]').forEach(link => {
     if (link.dataset.view === route.view) link.setAttribute('aria-current', 'page');

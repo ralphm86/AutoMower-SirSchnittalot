@@ -773,11 +773,12 @@ def _mowing_seconds_in_window(
     window_sec: int,
     mow_sec: float,
     chg_sec: float,
+    search_sec: float = 0,
 ) -> int:
     """Project cutting time contained in a wall-clock mowing window."""
     if window_sec <= 0 or mow_sec <= 0 or chg_sec <= 0:
         return max(0, window_sec)
-    cycle_sec = mow_sec + chg_sec
+    cycle_sec = mow_sec + max(0.0, search_sec) + chg_sec
     complete_cycles = int(window_sec // cycle_sec)
     remainder = window_sec - complete_cycles * cycle_sec
     return int(complete_cycles * mow_sec + min(mow_sec, remainder))
@@ -789,6 +790,7 @@ def _planned_mowing_seconds(window_sec: int, cycle_data: Optional[dict]) -> int:
             window_sec,
             cycle_data["avg_mow_h"] * 3600,
             cycle_data["avg_chg_h"] * 3600,
+            max(0.0, float(cycle_data.get("avg_search_h") or 0)) * 3600,
         )
     return max(0, window_sec)
 
@@ -797,21 +799,17 @@ def _effective_window_sec(
     target_mow_sec: int,
     mow_sec: float,
     chg_sec: float,
+    search_sec: float = 0,
 ) -> int:
     """
     Return the total wall-clock window duration (seconds) needed to achieve
     *target_mow_sec* of actual mowing, given the mower's observed charge-cycle
     behaviour.
 
-    The mower always charges to 100 % between mowing runs:
-      Mow → home → charge → mow → home → charge → … → final mow
-
-    For N total mowing segments (one per charge cycle), there are (N-1) charges
-    between them:
-      total = N * mow_sec_per_seg + (N-1) * chg_sec
-
-    where the last segment is a partial one if target is not a whole multiple of
-    mow_sec.
+        Searching and charging time both occur between mowing segments. The last
+        segment is partial when the target is not a whole multiple of ``mow_sec``.
+        The required window is the mowing target plus one search/charge interval
+        for every transition to another mowing segment.
     """
     if mow_sec <= 0 or chg_sec < 0:
         return target_mow_sec
@@ -823,7 +821,8 @@ def _effective_window_sec(
         n_charges = n_full
     else:                         # target is (nearly) a whole multiple
         n_charges = max(0, n_full - 1)
-    return int(n_full * mow_sec + rem_mow_sec + n_charges * chg_sec)
+    between_cycles_sec = max(0.0, search_sec) + chg_sec
+    return int(n_full * mow_sec + rem_mow_sec + n_charges * between_cycles_sec)
 
 
 def _snap_to_cycle_boundary(
@@ -831,12 +830,13 @@ def _snap_to_cycle_boundary(
     mow_sec: float,
     chg_sec: float,
     min_partial_sec: int,
+    search_sec: float = 0,
 ) -> int:
     """
     Snap a session duration to a clean charge-cycle boundary.
 
-    The mower's runtime pattern within a session is:
-      mow → home → charge → mow → home → charge → … → (partial) mow
+        The mower's runtime pattern within a session is:
+            mow → searching → charge → mow → searching → charge → … → (partial) mow
 
     If the final mowing segment would be shorter than *min_partial_sec*, the
     session is shortened so that it ends right after the preceding full charge
@@ -860,12 +860,77 @@ def _snap_to_cycle_boundary(
                 return int(elapsed)
             return sess_s  # acceptable partial (or the only segment)
         elapsed = next_elapsed
+        if search_sec > 0:
+            next_elapsed = elapsed + search_sec
+            if next_elapsed >= sess_s:
+                return sess_s
+            elapsed = next_elapsed
         # --- charging segment ---
         next_elapsed = elapsed + chg_sec
         if next_elapsed >= sess_s:
             # Session ends while the mower is still charging — that's fine
             return sess_s
         elapsed = next_elapsed
+
+
+def _project_cycle_phases(
+    session_sec: int,
+    cycle_data: Optional[dict],
+) -> Optional[dict]:
+    """Project the planner's phase sequence, applying its final-mow cutoff."""
+    if not cycle_data:
+        return None
+    mow_sec = float(cycle_data.get("avg_mow_h") or 0) * 3600
+    search_sec = max(0.0, float(cycle_data.get("avg_search_h") or 0)) * 3600
+    charge_sec = float(cycle_data.get("avg_chg_h") or 0) * 3600
+    if mow_sec <= 0 or charge_sec <= 0:
+        return None
+
+    projected_sec = _snap_to_cycle_boundary(
+        int(session_sec), mow_sec, charge_sec, _SNAP_MIN_PARTIAL_SEC,
+        search_sec=search_sec,
+    )
+    total_sec = max(0, int(projected_sec))
+    remaining = float(total_sec)
+    raw_segments: list[tuple[str, float]] = []
+
+    while remaining > 0.01:
+        for kind, phase_sec in (
+            ("mowing", mow_sec),
+            ("searching", search_sec),
+            ("charging", charge_sec),
+        ):
+            if remaining <= 0.01:
+                break
+            if phase_sec <= 0:
+                continue
+            used = min(remaining, phase_sec)
+            if raw_segments and raw_segments[-1][0] == kind:
+                raw_segments[-1] = (kind, raw_segments[-1][1] + used)
+            else:
+                raw_segments.append((kind, used))
+            remaining -= used
+
+    segments: list[dict] = []
+    assigned_sec = 0
+    cumulative_sec = 0.0
+    for index, (kind, duration_sec) in enumerate(raw_segments):
+        cumulative_sec += duration_sec
+        target_sec = total_sec if index == len(raw_segments) - 1 else int(round(cumulative_sec))
+        rounded_sec = max(0, target_sec - assigned_sec)
+        assigned_sec = target_sec
+        if rounded_sec:
+            segments.append({"kind": kind, "duration_s": rounded_sec})
+
+    projection = {
+        "duration_s": total_sec,
+        "min_partial_s": _SNAP_MIN_PARTIAL_SEC,
+        "source": cycle_data.get("source", "unknown"),
+        "segments": segments,
+    }
+    if cycle_data.get("observation_count") is not None:
+        projection["observation_count"] = int(cycle_data["observation_count"])
+    return projection
 
 
 def plan_schedule(
@@ -914,10 +979,14 @@ def plan_schedule(
     # achieves target_mow_sec of cutting time (rather than target_mow_sec of
     # wall-clock time which includes charging pauses).
     _cycle_note = ""
+    search_s = 0.0
     if cycle_data and cycle_data.get("avg_mow_h") and cycle_data.get("avg_chg_h"):
         mow_s = cycle_data["avg_mow_h"] * 3600
+        search_s = max(0.0, float(cycle_data.get("avg_search_h") or 0)) * 3600
         chg_s = cycle_data["avg_chg_h"] * 3600
-        target_dur_sec = _effective_window_sec(target_mow_sec, mow_s, chg_s)
+        target_dur_sec = _effective_window_sec(
+            target_mow_sec, mow_s, chg_s, search_sec=search_s
+        )
         _h = target_dur_sec // 3600
         _m = (target_dur_sec % 3600) // 60
         _mow_m = target_mow_sec // 60
@@ -927,8 +996,8 @@ def plan_schedule(
         )
         logger.debug(
             "Planner: cycle-aware window sizing: target_mow=%ds → window=%ds "
-            "(avg_mow=%.0fs avg_chg=%.0fs)",
-            target_mow_sec, target_dur_sec, mow_s, chg_s,
+            "(avg_mow=%.0fs avg_search=%.0fs avg_chg=%.0fs)",
+            target_mow_sec, target_dur_sec, mow_s, search_s, chg_s,
         )
     else:
         target_dur_sec = target_mow_sec
@@ -1053,7 +1122,7 @@ def plan_schedule(
         if growth:
             mowing_target_sec = int(backlog_sec)
             remaining_sec = int(
-                _effective_window_sec(backlog_sec, mow_s, chg_s)
+                _effective_window_sec(backlog_sec, mow_s, chg_s, search_sec=search_s)
                 if cycle_data and cycle_data.get("avg_mow_h") and cycle_data.get("avg_chg_h")
                 else backlog_sec
             )
@@ -1073,7 +1142,7 @@ def plan_schedule(
                 last_mow_date = date  # count today as mow day for interval
                 continue
             remaining_sec = (
-                _effective_window_sec(rem_mow, mow_s, chg_s)
+                _effective_window_sec(rem_mow, mow_s, chg_s, search_sec=search_s)
                 if cycle_data and cycle_data.get("avg_mow_h") and cycle_data.get("avg_chg_h")
                 else rem_mow
             )
@@ -1304,6 +1373,7 @@ def plan_schedule(
                         cycle_data["avg_mow_h"] * 3600,
                         cycle_data["avg_chg_h"] * 3600,
                         _SNAP_MIN_PARTIAL_SEC,
+                        search_sec=search_s,
                     )
                     if snapped != sess_s:
                         logger.debug(
@@ -1342,6 +1412,7 @@ def plan_schedule(
         for (start_s, sess_s, sess_reason) in day_sessions:
             start_dt = dt.datetime.combine(date, dt.time(0, 0)) + dt.timedelta(seconds=start_s)
             mowing_sec = _planned_mowing_seconds(sess_s, cycle_data)
+            phase_projection = _project_cycle_phases(sess_s, cycle_data)
             sessions.append({
                 "start_dt": start_dt,
                 "duration_sec": sess_s,
@@ -1349,6 +1420,8 @@ def plan_schedule(
                 "date": date.isoformat(),
                 "dow_name": DAY_NAMES[dow],
                 "reason": sess_reason,
+                "cycle_data": dict(cycle_data) if cycle_data else None,
+                "phase_projection": phase_projection,
             })
         last_mow_date = date
         if growth:
@@ -1517,10 +1590,12 @@ class PlannerAgent:
         # replans so the snap and window sizing still work when the mower is
         # temporarily disconnected at plan time).
         self._cycle_data: Optional[dict] = None
+        self._cycle_data_source: Optional[str] = None
+        self._cycle_data_used: Optional[dict] = None
         # Optional callable (set by web_app) that returns sample-derived cycle
-        # data {avg_mow_h, avg_chg_h} based on observed discharge/charge rates.
-        # Takes priority over the mower's lifetime statistics averages because
-        # it reflects recent real behaviour rather than all-time averages.
+        # data {avg_mow_h, avg_search_h, avg_chg_h} based on recent observations.
+        # It takes priority over lifetime statistics because it reflects recent
+        # mower behaviour.
         self._cycle_data_provider: Optional[Callable] = None
         # Optional callable returning total actual mowing seconds for today
         # (completed sessions from history + any ongoing session tracked by
@@ -1739,14 +1814,17 @@ class PlannerAgent:
         # ── Cycle data: try sample-derived rates first (most accurate), then
         # fall back to mower's lifetime statistics averages.
         cycle_data: Optional[dict] = None
+        cycle_data_source: Optional[str] = None
         if self._cycle_data_provider:
             try:
                 cycle_data = self._cycle_data_provider()
                 if cycle_data:
+                    cycle_data_source = "samples"
                     logger.debug(
                         "Planner: using learned cycle data — "
-                        "avg_mow=%.2fh avg_chg=%.2fh",
-                        cycle_data["avg_mow_h"], cycle_data["avg_chg_h"],
+                        "avg_mow=%.2fh avg_search=%.2fh avg_chg=%.2fh",
+                        cycle_data["avg_mow_h"], cycle_data.get("avg_search_h", 0),
+                        cycle_data["avg_chg_h"],
                     )
             except Exception as e:
                 logger.debug("Planner: cycle data provider error: %s", e)
@@ -1777,13 +1855,18 @@ class PlannerAgent:
                     stats = await mower.command("GetAllStatistics")
                     if stats and stats.get("numberOfChargingCycles", 0) > 0:
                         n = stats["numberOfChargingCycles"]
-                        avg_mow_h = stats["totalCuttingTime"] / n / 3600
-                        avg_chg_h = stats["totalChargingTime"] / n / 3600
-                        cycle_data = {"avg_mow_h": avg_mow_h, "avg_chg_h": avg_chg_h}
+                        cycle_data = {
+                            "avg_mow_h": stats["totalCuttingTime"] / n / 3600,
+                            "avg_search_h": float(stats.get("totalSearchingTime") or 0) / n / 3600,
+                            "avg_chg_h": stats["totalChargingTime"] / n / 3600,
+                            "observation_count": n,
+                        }
+                        cycle_data_source = "statistics"
                         logger.debug(
                             "Planner: cycle data from mower stats — "
-                            "avg_mow=%.2fh avg_chg=%.2fh",
-                            avg_mow_h, avg_chg_h,
+                            "avg_mow=%.2fh avg_search=%.2fh avg_chg=%.2fh",
+                            cycle_data["avg_mow_h"], cycle_data["avg_search_h"],
+                            cycle_data["avg_chg_h"],
                         )
             except Exception as e:
                 logger.warning("Planner: could not read mower stats for cycle data: %s", e)
@@ -1791,13 +1874,23 @@ class PlannerAgent:
         # Update cache with whatever we obtained this run; fall back to cache
         # when this run yielded nothing (mower offline, provider returned None).
         if cycle_data is not None:
-            self._cycle_data = cycle_data
+            self._cycle_data = dict(cycle_data)
+            self._cycle_data_source = cycle_data_source
         elif self._cycle_data is not None:
-            cycle_data = self._cycle_data
+            cycle_data = dict(self._cycle_data)
+            cycle_data_source = f"cached_{self._cycle_data_source or 'unknown'}"
             logger.debug(
-                "Planner: using cached cycle data — avg_mow=%.2fh avg_chg=%.2fh",
-                cycle_data["avg_mow_h"], cycle_data["avg_chg_h"],
+                "Planner: using cached cycle data — "
+                "avg_mow=%.2fh avg_search=%.2fh avg_chg=%.2fh",
+                cycle_data["avg_mow_h"], cycle_data.get("avg_search_h", 0),
+                cycle_data["avg_chg_h"],
             )
+
+        if cycle_data is not None:
+            cycle_data = {**cycle_data, "source": cycle_data_source or "unknown"}
+            self._cycle_data_used = dict(cycle_data)
+        else:
+            self._cycle_data_used = None
 
         sessions, log = plan_schedule(config, periods, daily=daily,
                                       seeded_last_mow_date=seed_date,

@@ -16,6 +16,8 @@ from planner import (
     plan_schedule,
     parse_forecast,
     _effective_window_sec,
+    _mowing_seconds_in_window,
+    _project_cycle_phases,
     _snap_to_cycle_boundary,
     record_mowing_day,
     get_mow_sec_today,
@@ -249,6 +251,16 @@ class TestCycleMath:
     def test_effective_window_no_data_returns_target(self):
         assert _effective_window_sec(7200, 0, 0) == 7200
 
+    def test_effective_window_accounts_for_search_between_mow_cycles(self):
+        window = _effective_window_sec(
+            target_mow_sec=2 * 3600,
+            mow_sec=3600,
+            chg_sec=1800,
+            search_sec=900,
+        )
+        assert window == 2 * 3600 + 1800 + 900
+        assert _mowing_seconds_in_window(window, 3600, 1800, 900) == 2 * 3600
+
     def test_snap_keeps_short_single_segment(self):
         # Window shorter than one full cycle is returned unchanged.
         assert _snap_to_cycle_boundary(1800, 3600, 1800, 1800) == 1800
@@ -260,6 +272,62 @@ class TestCycleMath:
             int(1.6667 * 3600), 3600, 1800, 30 * 60
         )
         assert snapped == pytest.approx(1.5 * 3600, abs=60)
+
+    def test_search_aware_snap_and_phase_projection_trim_short_mow_tail(self):
+        cycle_data = {
+            "avg_mow_h": 1.0,
+            "avg_search_h": 0.25,
+            "avg_chg_h": 0.5,
+            "source": "samples",
+            "observation_count": 3,
+        }
+        session_sec = 3600 + 900 + 1800 + 600
+        snapped = _snap_to_cycle_boundary(
+            session_sec, 3600, 1800, 1800, search_sec=900
+        )
+        projection = _project_cycle_phases(session_sec, cycle_data)
+
+        assert snapped == 3600 + 900 + 1800
+        assert projection["duration_s"] == snapped
+        assert projection["source"] == "samples"
+        assert projection["observation_count"] == 3
+        assert projection["segments"] == [
+            {"kind": "mowing", "duration_s": 3600},
+            {"kind": "searching", "duration_s": 900},
+            {"kind": "charging", "duration_s": 1800},
+        ]
+
+    def test_cycle_plan_sizes_window_and_projection_with_search_time(self):
+        tomorrow = dt.date.today() + dt.timedelta(days=1)
+        config = _cfg(
+            available_windows=[{
+                "day": tomorrow.weekday(),
+                "start_hour": 8,
+                "end_hour": 20,
+            }],
+            max_duration_minutes=180,
+        )
+        sessions, _ = plan_schedule(
+            config,
+            _good_forecast(),
+            cycle_data={
+                "avg_mow_h": 1.0,
+                "avg_search_h": 0.25,
+                "avg_chg_h": 0.5,
+                "source": "statistics",
+            },
+        )
+
+        assert sessions
+        session = sessions[0]
+        assert session["duration_sec"] == 2 * 3600 + 1800 + 900
+        assert session["mowing_sec"] == 2 * 3600
+        assert session["phase_projection"]["segments"] == [
+            {"kind": "mowing", "duration_s": 3600},
+            {"kind": "searching", "duration_s": 900},
+            {"kind": "charging", "duration_s": 1800},
+            {"kind": "mowing", "duration_s": 3600},
+        ]
 
     def test_cycle_plan_separates_window_and_cutting_seconds(self):
         sessions, log = plan_schedule(
@@ -304,6 +372,46 @@ class TestParseForecast:
 
 # ─── Planner runtime freshness ────────────────────────────────────────────────
 class TestPlannerRuntimeFreshness:
+    async def test_statistics_cycle_data_includes_searching(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        config = {
+            **planner.DEFAULT_CONFIG,
+            "available_windows": _all_day_windows(),
+        }
+        monkeypatch.setattr(planner, "load_config", lambda: dict(config))
+        monkeypatch.setattr(planner, "save_config", lambda *_a, **_k: None)
+        monkeypatch.setattr(planner, "save_plan_log", lambda *_a, **_k: None)
+        monkeypatch.setattr(planner, "save_planned_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            planner,
+            "fetch_forecast",
+            AsyncMock(return_value={"timezone": "UTC", "hourly": {}, "daily": {}}),
+        )
+
+        stats = {
+            "numberOfChargingCycles": 3,
+            "totalCuttingTime": 6 * 3600,
+            "totalSearchingTime": 90 * 60,
+            "totalChargingTime": 3 * 3600,
+        }
+        mower = MagicMock()
+        mower.is_connected.return_value = True
+        mower.command = AsyncMock(return_value=stats)
+        agent = planner.PlannerAgent()
+        agent.set_mower_provider(lambda: mower)
+        agent._install_placeholder_if_needed = AsyncMock()
+
+        await agent.run_once()
+
+        assert agent._cycle_data_used == {
+            "avg_mow_h": 2.0,
+            "avg_search_h": 0.5,
+            "avg_chg_h": 1.0,
+            "observation_count": 3,
+            "source": "statistics",
+        }
+
     async def test_placeholder_write_backs_up_legacy_calendar_first(self):
         from automower_ble.protocol import TaskInformation
         from unittest.mock import AsyncMock, MagicMock

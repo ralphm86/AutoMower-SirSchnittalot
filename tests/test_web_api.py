@@ -1321,6 +1321,34 @@ class TestStatistics:
 
 # ─── Runtime estimate ─────────────────────────────────────────────────────────
 class TestRuntimeEstimate:
+    def test_learned_cycle_data_includes_observed_searching(self, web, monkeypatch):
+        from automower_ble.protocol import MowerActivity
+
+        samples = []
+        timestamp = 0
+        phases = [
+            (MowerActivity.MOWING, 3600, 80, 20),
+            (MowerActivity.GOING_HOME, 900, 20, 20),
+            (MowerActivity.CHARGING, 1800, 20, 80),
+            (MowerActivity.GOING_OUT, 600, 80, 80),
+            (MowerActivity.MOWING, 300, 80, 75),
+        ]
+        for activity, duration_s, start_battery, end_battery in phases:
+            for step in range(4):
+                fraction = step / 3
+                samples.append({
+                    "ts": timestamp + duration_s * fraction,
+                    "activity": activity.value,
+                    "battery": start_battery + (end_battery - start_battery) * fraction,
+                })
+            timestamp += duration_s
+
+        monkeypatch.setattr(web.store, "recent_samples", lambda _limit: samples)
+        cycle_data = web._learned_cycle_data()
+
+        assert cycle_data["avg_search_h"] == pytest.approx(1500 / 3600)
+        assert cycle_data["observation_count"] == 1
+
     @pytest.mark.parametrize("duration", [0, 0.249, 12.001])
     def test_rejects_out_of_range_duration(self, connected_client, duration):
         response = connected_client.get(
@@ -1414,6 +1442,25 @@ class TestPlannerContracts:
         web.planner.last_run = now.isoformat(timespec="seconds")
         web.planner.last_result = "Planned 1 session(s) for next 7 days"
         web.planner.last_timezone = "Europe/Berlin"
+        cycle_data = {
+            "avg_mow_h": 1.5,
+            "avg_search_h": 0.25,
+            "avg_chg_h": 0.5,
+            "source": "statistics",
+            "observation_count": 12,
+        }
+        phase_projection = {
+            "duration_s": 8100,
+            "min_partial_s": 1800,
+            "source": "statistics",
+            "observation_count": 12,
+            "segments": [
+                {"kind": "mowing", "duration_s": 5400},
+                {"kind": "searching", "duration_s": 900},
+                {"kind": "charging", "duration_s": 1800},
+            ],
+        }
+        web.planner._cycle_data_used = cycle_data
         web.planner.last_log = [
             {
                 "date": start.date().isoformat(),
@@ -1447,6 +1494,8 @@ class TestPlannerContracts:
                 "duration_sec": 8100,
                 "mowing_sec": 5400,
                 "reason": "Good — clear sky",
+                "cycle_data": cycle_data,
+                "phase_projection": phase_projection,
             }
         ]
 
@@ -1460,6 +1509,7 @@ class TestPlannerContracts:
         assert body["summary"]["window_s"] == 8100
         assert body["summary"]["cutting_s"] == 5400
         assert body["summary"]["next_start_at"] == start.isoformat()
+        assert body["cycle_data"] == cycle_data
 
         day = next(day for day in body["days"] if day["decision"] == "session")
         assert day["date"] == start.date().isoformat()
@@ -1471,6 +1521,8 @@ class TestPlannerContracts:
                 "window_s": 8100,
                 "mowing_s": 5400,
                 "reason": "Good — clear sky",
+                "cycle_data": cycle_data,
+                "phase_projection": phase_projection,
             }
         ]
         assert body["days"][1]["decision"] == "done"

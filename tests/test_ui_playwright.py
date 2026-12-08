@@ -1249,12 +1249,50 @@ class TestPlanning:
         first_session = {
             **PLANNER_STATUS["days"][1]["sessions"][0],
             "window_s": 8100,
+            "cycle_data": {
+                "avg_mow_h": 1.5,
+                "avg_search_h": 0.25,
+                "avg_chg_h": 0.5,
+                "source": "samples",
+                "observation_count": 21,
+            },
+            "phase_projection": {
+                "duration_s": 8100,
+                "min_partial_s": 1800,
+                "source": "samples",
+                "observation_count": 21,
+                "segments": [
+                    {"kind": "mowing", "duration_s": 5400},
+                    {"kind": "searching", "duration_s": 900},
+                    {"kind": "charging", "duration_s": 1800},
+                ],
+            },
         }
         second_session = {
             "start_at": "2026-11-19T14:00:00+01:00",
             "end_at": "2026-11-19T16:00:00+01:00",
             "mowing_s": 3600,
             "window_s": 7200,
+            "cycle_data": {
+                "avg_mow_h": 0.5,
+                "avg_search_h": 0.25,
+                "avg_chg_h": 0.5,
+                "source": "statistics",
+                "observation_count": 12,
+            },
+            "phase_projection": {
+                "duration_s": 7200,
+                "min_partial_s": 1800,
+                "source": "statistics",
+                "observation_count": 12,
+                "segments": [
+                    {"kind": "mowing", "duration_s": 1800},
+                    {"kind": "searching", "duration_s": 900},
+                    {"kind": "charging", "duration_s": 1800},
+                    {"kind": "mowing", "duration_s": 1800},
+                    {"kind": "searching", "duration_s": 900},
+                ],
+            },
         }
         plan = {
             **PLANNER_STATUS,
@@ -1350,18 +1388,15 @@ class TestPlanning:
         phase_sessions = details.locator(".plan-phase-session")
         phase_sessions.nth(1).locator(".plan-phase-timeline").wait_for(timeout=5000)
         assert phase_sessions.count() == 2
-        phase_sessions.nth(0).get_by_text("1.50 h", exact=True).wait_for(timeout=5000)
-        phase_sessions.nth(0).get_by_text("0.50 h", exact=True).wait_for(timeout=5000)
-        phase_sessions.nth(0).get_by_text("0.25 h", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("1 h 30 m", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("30 m", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("15 m", exact=True).wait_for(timeout=5000)
         phase_sessions.nth(0).get_by_text("1", exact=True).wait_for(timeout=5000)
-        phase_sessions.nth(0).get_by_text("21 samples", exact=False).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("21 observed cycles", exact=False).wait_for(timeout=5000)
         assert phase_sessions.nth(0).locator(".plan-phase-timeline").get_attribute(
             "aria-label"
         ) == "Estimated phases: mowing 1 h 30 m, searching 15 m, charging 30 m"
-        assert sorted(url.rsplit("duration_hours=", 1)[1] for url in runtime_requests) == [
-            "2.0000",
-            "2.2500",
-        ]
+        assert runtime_requests == []
 
         second_day_button = planning.locator(
             '.week-day > button[data-arg="2026-11-20"]'
@@ -1374,18 +1409,15 @@ class TestPlanning:
         )
         details.get_by_text("No session planned", exact=True).wait_for(timeout=5000)
         details.get_by_text("High 4.0°C / low 2.0°C", exact=False).wait_for(timeout=5000)
-        assert len(runtime_requests) == 2
+        assert runtime_requests == []
 
     def test_phase_estimate_explains_when_history_is_insufficient(self, page, live_server):
         _open_gui(page, live_server, "planning")
         details = _visible_section(page, "planning").locator("#planning-day-detail")
 
         details.get_by_text(
-            "Not enough observed data for a phase estimate.", exact=False
+            "Not enough complete cycle data to project phases.", exact=False
         ).wait_for(timeout=5000)
-        details.get_by_text("Source: available history.", exact=False).wait_for(
-            timeout=5000
-        )
 
     def test_zero_session_plan_is_successful_but_not_empty_success(
         self, page, live_server
