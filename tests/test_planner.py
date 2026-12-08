@@ -169,6 +169,37 @@ class TestPlanSchedule:
         assert rain_entry["detail"]["rain_mm"] == 5.0
         assert rain_entry["detail"]["max_rain_mm_h"] == 0.5
 
+    def test_weather_failure_includes_timestamped_hourly_details(self):
+        target_day = dt.date.today() + dt.timedelta(days=1)
+        forecast = _good_forecast()
+        weather = [(8, 0.6, 3.9), (9, 0.9, 4.1), (10, 1.2, 4.5)]
+        expected_failures = []
+        for hour, rain, temperature in weather:
+            timestamp = dt.datetime.combine(target_day, dt.time(hour))
+            period = next(p for p in forecast if p["dt"] == timestamp)
+            period["rain_mm"] = rain
+            period["temp_c"] = temperature
+            expected_failures.append({
+                "at": timestamp.isoformat(),
+                "rain_mm": rain,
+                "temp_c": temperature,
+            })
+
+        _, log = plan_schedule(
+            _cfg(available_windows=[{
+                "day": target_day.weekday(),
+                "start_hour": 8,
+                "end_hour": 11,
+            }]),
+            forecast,
+        )
+
+        entry = next(item for item in log if item["date"] == target_day.isoformat())
+        assert entry["reason"] == "Weather unsuitable for mowing"
+        assert entry["detail"]["temp_c"] == 3.9
+        assert entry["detail"]["rain_mm"] == 1.2
+        assert entry["detail"]["weather_failures"] == expected_failures
+
     def test_structured_decisions_cover_windows_and_intervals(self):
         _, no_window_log = plan_schedule(
             _cfg(available_windows=[]), _good_forecast()

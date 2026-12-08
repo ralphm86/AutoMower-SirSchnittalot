@@ -2426,6 +2426,14 @@ async def get_planner_config():
     return cfg
 
 
+async def _check_newly_enabled_watchdog(previous: dict, current: dict) -> None:
+    if current.get("watchdog_enabled") and not previous.get("watchdog_enabled"):
+        try:
+            await watchdog.check_once()
+        except Exception as exc:
+            logger.warning("Immediate watchdog check failed after config save: %s", exc)
+
+
 @app.post("/api/planner/config")
 async def set_planner_config(req: PlannerConfigRequest):
     """Save config and route control-mode changes through calendar ownership."""
@@ -2442,6 +2450,7 @@ async def set_planner_config(req: PlannerConfigRequest):
     if target_enabled == current_enabled:
         planner_save_config(cfg)
         await _apply_planner_enabled(target_enabled)
+        await _check_newly_enabled_watchdog(existing, cfg)
         return {"status": "ok", "enabled": target_enabled}
 
     # Persist all non-mode edits while the old owner is still authoritative.
@@ -2460,6 +2469,7 @@ async def set_planner_config(req: PlannerConfigRequest):
             result="failed",
         )
         raise HTTPException(409, detail=exc.public_detail()) from exc
+    await _check_newly_enabled_watchdog(existing, cfg)
     return {
         "status": "ok",
         "enabled": target_enabled,
@@ -2584,7 +2594,9 @@ async def get_planner_status():
     cfg = {**PLANNER_DEFAULT_CONFIG, **planner_load_config()}
     state = _planner_public_state(cfg)
     normalised_log = [_normalise_plan_log_entry(entry) for entry in planner.last_log]
-    future = _future_planned_sessions()
+    planner_active = bool(cfg.get("enabled")) and not bool(cfg.get("winter_mode"))
+    future = _future_planned_sessions() if planner_active else []
+    days = _planner_days() if planner_active else []
     freshness = _planner_freshness(cfg, state)
     next_session = _public_planned_session(future[0]) if future else None
     return {
@@ -2605,7 +2617,7 @@ async def get_planner_status():
             ),
             "next_start_at": next_session["start_at"] if next_session else None,
         },
-        "days": _planner_days(),
+        "days": days,
         "last_log": normalised_log,
         "replan_interval_hours": cfg.get("replan_interval_hours", 6.0),
         "replan_time": cfg.get("replan_time", ""),
@@ -2620,7 +2632,7 @@ async def get_planner_status():
                 ).strftime("%H:%M"),
                 "duration_minutes": planner._active_session["duration_sec"] // 60,
             }
-            if planner._active_session else None
+            if planner_active and planner._active_session else None
         ),
         "planned_sessions": [
             {
@@ -2634,13 +2646,67 @@ async def get_planner_status():
                 "start_dt": session["start_dt"].isoformat(),
             }
             for session in planner._planned_sessions
-        ],
+        ] if planner_active else [],
     }
+
+
+_FORECAST_CACHE_TTL_SECONDS = 3 * 60 * 60
+_FORECAST_RETRY_DELAY_SECONDS = 15 * 60
+_forecast_refresh_lock = asyncio.Lock()
+_forecast_refresh_attempt_at: Optional[dt.datetime] = None
+
+
+async def _refresh_planner_forecast_if_stale() -> None:
+    global _forecast_refresh_attempt_at
+
+    if _demo:
+        return
+    config = planner_load_config()
+    latitude = config.get("location_lat")
+    longitude = config.get("location_lon")
+    if latitude is None or longitude is None:
+        return
+
+    async with _forecast_refresh_lock:
+        now = dt.datetime.now().astimezone()
+        age = _timestamp_age(planner.last_forecast_at)
+        if age is not None and age < _FORECAST_CACHE_TTL_SECONDS:
+            return
+        if (
+            _forecast_refresh_attempt_at is not None
+            and (now - _forecast_refresh_attempt_at).total_seconds()
+            < _FORECAST_RETRY_DELAY_SECONDS
+        ):
+            return
+
+        _forecast_refresh_attempt_at = now
+        try:
+            data = await planner_module.fetch_forecast(
+                float(latitude), float(longitude)
+            )
+            periods = planner_module.parse_forecast(data)
+            if not periods:
+                raise RuntimeError("Weather provider returned no hourly forecast data")
+            daily = planner_module.parse_daily(data)
+        except Exception as exc:
+            planner.last_forecast_error = str(exc)
+            return
+
+        planner.last_forecast = planner_module.forecast_to_serialisable(periods)
+        planner.last_daily = planner_module.daily_to_serialisable(daily)
+        planner.last_forecast_at = dt.datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        )
+        planner.last_forecast_error = None
+        planner.last_timezone = data.get("timezone") or str(
+            dt.datetime.now().astimezone().tzinfo
+        )
 
 
 @app.get("/api/planner/forecast")
 async def get_planner_forecast():
-    """Return weather/growth data with freshness independent of mower status."""
+    """Return cached forecast data, refreshing it independently of Smart planning."""
+    await _refresh_planner_forecast_if_stale()
     fetched_at = planner.last_forecast_at
     return {
         "forecast": planner.last_forecast,

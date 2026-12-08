@@ -326,6 +326,32 @@ class TestWatchdogContract:
         unavailable = client.get("/api/watchdog/status").json()
         assert unavailable["state"] == "unavailable"
 
+    def test_enabling_watchdog_checks_weather_immediately_once(
+        self, web, client, monkeypatch
+    ):
+        cfg = {**web.PLANNER_DEFAULT_CONFIG, "enabled": False, "watchdog_enabled": False}
+        monkeypatch.setattr(web, "planner_load_config", lambda: dict(cfg))
+        monkeypatch.setattr(web, "planner_save_config", lambda value: cfg.update(value))
+        checks = []
+
+        async def check_once():
+            checks.append(True)
+            return "Weather OK"
+
+        monkeypatch.setattr(web.watchdog, "check_once", check_once)
+
+        response = client.post(
+            "/api/planner/config", json={**cfg, "watchdog_enabled": True}
+        )
+        assert response.status_code == 200
+        assert checks == [True]
+
+        response = client.post(
+            "/api/planner/config", json={**cfg, "watchdog_enabled": True}
+        )
+        assert response.status_code == 200
+        assert checks == [True]
+
 
 # ─── Connection lifecycle ─────────────────────────────────────────────────────
 class TestConnection:
@@ -1489,6 +1515,50 @@ class TestPlannerContracts:
         assert body["last_log"][0]["status"] == "scheduled"
         assert "decision" in body["last_log"][0]
 
+    def test_status_keeps_history_but_hides_plan_when_classic_mode_is_active(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        now = dt.datetime.now().astimezone()
+        old_date = (now.date() - dt.timedelta(days=27)).isoformat()
+        start = now + dt.timedelta(days=1)
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {"enabled": False, "winter_mode": False},
+        )
+        web.planner.last_run = None
+        web.planner.last_result = "Never run"
+        web.planner.last_log = [
+            {
+                "date": old_date,
+                "dow_name": "Thursday",
+                "status": "scheduled",
+                "reason": "A previous Smart plan",
+                "task": [{"start_time": "10:00", "duration_minutes": 60}],
+            }
+        ]
+        web.planner._planned_sessions = [
+            {
+                "date": start.date().isoformat(),
+                "dow_name": start.strftime("%A"),
+                "start_dt": start,
+                "duration_sec": 3600,
+                "mowing_sec": 3600,
+                "reason": "A persisted future Smart session",
+            }
+        ]
+        web.planner._active_session = None
+
+        body = client.get("/api/planner/status").json()
+
+        assert body["enabled"] is False
+        assert body["days"] == []
+        assert body["summary"]["session_count"] == 0
+        assert body["planned_sessions"] == []
+        assert body["last_log"][0]["date"] == old_date
+
     def test_invalid_setup_has_distinct_state(self, web, client, monkeypatch):
         monkeypatch.setattr(
             web,
@@ -1534,6 +1604,58 @@ class TestPlannerContracts:
         web.planner.last_forecast = [{"dt": fetched_at.isoformat()}]
         web.planner.last_forecast_at = fetched_at.isoformat(timespec="seconds")
         assert client.get("/api/planner/forecast").json()["source"] == "demo"
+
+    def test_forecast_endpoint_refreshes_cache_without_smart_planning(
+        self, web, client, monkeypatch
+    ):
+        import datetime as dt
+
+        monkeypatch.setattr(web, "_demo", False)
+        monkeypatch.setattr(
+            web,
+            "planner_load_config",
+            lambda: {
+                "enabled": False,
+                "location_lat": 52.0,
+                "location_lon": 4.0,
+            },
+        )
+        monkeypatch.setattr(web, "_forecast_refresh_attempt_at", None)
+        web.planner.last_forecast = []
+        web.planner.last_daily = {}
+        web.planner.last_forecast_at = None
+        web.planner.last_forecast_error = None
+        calls = []
+        forecast_time = (dt.datetime.now() + dt.timedelta(hours=1)).replace(
+            minute=0, second=0, microsecond=0
+        )
+        response_data = {
+            "hourly": {
+                "time": [forecast_time.isoformat(timespec="minutes")],
+                "temperature_2m": [8.5],
+                "precipitation": [0.2],
+                "windspeed_10m": [2.0],
+                "weathercode": [1],
+            },
+            "daily": {},
+            "timezone": "Europe/Berlin",
+            "utc_offset_seconds": 3600,
+        }
+
+        async def fake_fetch_forecast(latitude, longitude):
+            calls.append((latitude, longitude))
+            return response_data
+
+        monkeypatch.setattr(web.planner_module, "fetch_forecast", fake_fetch_forecast)
+
+        body = client.get("/api/planner/forecast").json()
+
+        assert calls == [(52.0, 4.0)]
+        assert body["source"] == "live"
+        assert body["forecast"][0]["temp_c"] == 8.5
+        assert body["timezone"] == "Europe/Berlin"
+        assert client.get("/api/planner/forecast").json()["forecast"] == body["forecast"]
+        assert calls == [(52.0, 4.0)]
 
 
 # ─── GPS location and lawn coverage ───────────────────────────────────────────

@@ -580,6 +580,18 @@ def _weather_decision_detail(
         and p["dt"].hour < end_h
         and p["dt"].hour + 1 > start_h
     ]
+    weather_failures = []
+    for period in day_periods:
+        failure = {"at": period["dt"].isoformat()}
+        if period["rain_mm"] > max_rain:
+            failure["rain_mm"] = period["rain_mm"]
+        if period["temp_c"] < min_temp:
+            failure["temp_c"] = period["temp_c"]
+        if period["wind_ms"] > max_wind:
+            failure["wind_ms"] = period["wind_ms"]
+        if len(failure) > 1:
+            weather_failures.append(failure)
+
     cold = [p["temp_c"] for p in day_periods if p["temp_c"] < min_temp]
     wet = [p["rain_mm"] for p in day_periods if p["rain_mm"] > max_rain]
     windy = [p["wind_ms"] for p in day_periods if p["wind_ms"] > max_wind]
@@ -588,6 +600,8 @@ def _weather_decision_detail(
         "max_rain_mm_h": max_rain,
         "max_wind_ms": max_wind,
     }
+    if weather_failures:
+        detail["weather_failures"] = weather_failures
     if cold:
         detail["temp_c"] = min(cold)
     if wet:
@@ -748,8 +762,7 @@ def _find_best_subwindow(
 
     if best_start_sec is None or best_dur_sec < min_dur_sec:
         if best_start_sec is None:
-            bad = [s[3] for s in slots if not s[2]]
-            return None, 0, f"Bad weather: {'; '.join(bad[:2])}"
+            return None, 0, "Weather unsuitable for mowing"
         return None, 0, f"Best dry run only {best_dur_sec // 60} min < min {min_dur_sec // 60} min"
 
     session_sec = max(min_dur_sec, min(max_dur_sec, target_dur_sec, best_dur_sec))

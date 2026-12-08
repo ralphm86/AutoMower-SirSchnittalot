@@ -17,6 +17,7 @@ Not part of the default ``pytest`` run (excluded in pyproject). Run explicitly:
 import socket
 import threading
 import time
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -231,9 +232,11 @@ def _mock_app_api(
     messages=None,
     events=None,
     schedule=None,
+    schedule_backup=None,
     watchdog=None,
     forecast=None,
     config=None,
+    runtime_estimate=None,
 ):
     winter = winter or {**WINTER_ENTER, "advice": None, "reason": ""}
     sessions = sessions or {"sessions": []}
@@ -251,13 +254,25 @@ def _mock_app_api(
         "next_action_at": "2026-11-18T12:05:00+01:00",
         "mode": "smart",
     }
-    forecast = forecast or {"hours": [], "source": "demo", "age_s": 1}
+    forecast = forecast or {
+        "forecast": [],
+        "daily": {},
+        "timezone": "Europe/Berlin",
+        "source": "demo",
+        "age_s": 1,
+    }
+    runtime_estimate = runtime_estimate or {
+        "sample_count": 0,
+        "data_source": "insufficient_data",
+        "projection": None,
+    }
     routes = {
         "**/api/connection": connection,
         "**/api/status": status,
         "**/api/planner/status": planner,
         "**/api/planner/config": config or {"enabled": True, "adaptive_enabled": True},
         "**/api/planner/forecast": forecast,
+        "**/api/runtime_estimate*": runtime_estimate,
         "**/api/watchdog/status": watchdog,
         "**/api/capabilities": CAPABILITIES,
         "**/api/schedule": schedule,
@@ -273,7 +288,12 @@ def _mock_app_api(
         "**/api/gps/**": {"track": []},
     }
     for pattern, payload in routes.items():
-        _json_route(page, pattern, payload)
+        if pattern == "**/api/runtime_estimate*" and callable(payload):
+            page.route(pattern, payload)
+        else:
+            _json_route(page, pattern, payload)
+    if schedule_backup is not None:
+        _json_route(page, "**/api/schedule/backup", schedule_backup)
 
 
 # ─── Tests ────────────────────────────────────────────────────────────────────
@@ -322,6 +342,44 @@ class TestShell:
         nav.get_by_role("link", name="Control", exact=True).click()
         _visible_section(page, "control")
         assert page.url.endswith("#control")
+
+    def test_entering_sections_refreshes_authoritative_state(self, page, live_server):
+        _open_gui(page, live_server)
+        page.get_by_label("Global status").get_by_text("DEMO", exact=False).wait_for(
+            timeout=5000
+        )
+        watchdog_requests = []
+        page.on(
+            "request",
+            lambda request: watchdog_requests.append(request.url)
+            if request.url.endswith("/api/watchdog/status")
+            else None,
+        )
+        nav = _main_nav(page)
+
+        for _, route in GUI_SECTIONS[1:]:
+            previous = len(watchdog_requests)
+            nav.locator(f'a[data-view="{route}"]').click()
+            _visible_section(page, route)
+            deadline = time.time() + 5
+            while len(watchdog_requests) == previous and time.time() < deadline:
+                page.wait_for_timeout(20)
+            assert len(watchdog_requests) == previous + 1
+
+        previous = len(watchdog_requests)
+        nav.get_by_role("link", name="Planning", exact=True).click()
+        deadline = time.time() + 5
+        while len(watchdog_requests) == previous and time.time() < deadline:
+            page.wait_for_timeout(20)
+        assert len(watchdog_requests) == previous + 1
+
+        for tab_name in ("Rules & windows", "Upcoming week"):
+            previous = len(watchdog_requests)
+            page.get_by_role("tab", name=tab_name, exact=True).click()
+            deadline = time.time() + 5
+            while len(watchdog_requests) == previous and time.time() < deadline:
+                page.wait_for_timeout(20)
+            assert len(watchdog_requests) == previous + 1
 
     def test_direct_link_reload_and_history_keep_destination(self, page, live_server):
         _open_gui(page, live_server, "activity/sessions")
@@ -408,6 +466,388 @@ class TestTruthfulOverview:
             state="visible", timeout=5000
         )
         assert "Updated just now" not in overview.inner_text()
+
+    def test_enabled_watchdog_explains_its_pending_first_check(self, page, live_server):
+        watchdog = {
+            "enabled": True,
+            "state": "monitoring",
+            "mode": "smart",
+            "last_check": None,
+            "next_action_at": None,
+            "last_weather": None,
+        }
+        _open_gui(page, live_server, watchdog=watchdog)
+        overview = _visible_section(page, "overview")
+
+        overview.get_by_text("First check pending", exact=True).wait_for(timeout=5000)
+        assert "Never checked" not in overview.inner_text()
+        assert "Checking current weather after enablement" in overview.inner_text()
+
+    def test_completed_watchdog_check_shows_weather_measurements(
+        self, page, live_server
+    ):
+        watchdog = {
+            "enabled": True,
+            "state": "monitoring",
+            "mode": "smart",
+            "last_check": "2026-11-18T11:58:00+01:00",
+            "next_action_at": "2026-11-18T12:05:00+01:00",
+            "last_weather": {
+                "description": "mainly clear",
+                "rain_mm": 0,
+                "wind_ms": 1,
+            },
+        }
+        _open_gui(page, live_server, watchdog=watchdog)
+        overview = _visible_section(page, "overview")
+
+        overview.get_by_text("Monitoring", exact=True).wait_for(timeout=5000)
+        overview.get_by_text("mainly clear · 0.0 mm/h rain · 1.0 m/s wind", exact=True).wait_for(
+            timeout=5000
+        )
+        assert "Last check" in overview.inner_text()
+
+    def test_disabled_watchdog_points_back_to_planning_rules(self, page, live_server):
+        watchdog = {
+            "enabled": False,
+            "state": "disabled",
+            "mode": "smart",
+            "last_check": "2026-11-18T11:58:00+01:00",
+        }
+        _open_gui(page, live_server, watchdog=watchdog)
+        overview = _visible_section(page, "overview")
+
+        overview.get_by_text("Watchdog off", exact=True).wait_for(timeout=5000)
+        overview.get_by_text("Disabled in Planning rules", exact=True).wait_for(
+            timeout=5000
+        )
+
+    def test_forecast_and_watchdog_are_separate_and_show_their_timestamps(
+        self, page, live_server
+    ):
+        now = datetime.now().astimezone()
+        forecast_at = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        forecast = {
+            "forecast": [{
+                "dt": forecast_at.isoformat(),
+                "temp_c": 8,
+                "rain_mm": 0,
+                "wind_ms": 2.2,
+                "description": "Partly cloudy",
+                "icon": "1",
+            }],
+            "daily": {},
+            "timezone": "Europe/Berlin",
+            "fetched_at": now.isoformat(),
+            "source": "live",
+            "age_s": 45,
+            "error": None,
+        }
+        watchdog = {
+            "enabled": True,
+            "state": "monitoring",
+            "mode": "smart",
+            "last_check": now.isoformat(),
+            "next_action_at": (now + timedelta(minutes=5)).isoformat(),
+            "last_weather": {
+                "description": "mainly clear",
+                "rain_mm": 0.2,
+                "wind_ms": 1,
+                "checked_at": now.isoformat(),
+            },
+        }
+        _open_gui(page, live_server, forecast=forecast, watchdog=watchdog)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        forecast_block = conditions.locator(".forecast-block")
+        watchdog_block = conditions.locator(".watchdog-block")
+
+        forecast_block.get_by_text("Hourly forecast", exact=True).wait_for(timeout=5000)
+        forecast_block.locator(".forecast-temperature").get_by_text(
+            "8.0 °C", exact=True
+        ).wait_for(timeout=5000)
+        forecast_block.get_by_text("Partly cloudy", exact=False).wait_for(timeout=5000)
+        forecast_block.locator(".forecast-status").get_by_text(
+            "Live forecast", exact=True
+        ).wait_for(timeout=5000)
+        forecast_block.locator(".measurement-rain").get_by_text(
+            "0.0 mm/h", exact=True
+        ).wait_for(timeout=5000)
+        assert "0.2 mm/h" not in forecast_block.inner_text()
+        watchdog_block.get_by_text("Last check", exact=False).wait_for(timeout=5000)
+        watchdog_block.get_by_text("Next action", exact=False).wait_for(timeout=5000)
+        watchdog_block.locator(".watchdog-detail").get_by_text(
+            "mainly clear · 0.2 mm/h rain · 1.0 m/s wind", exact=True
+        ).wait_for(timeout=5000)
+
+    def test_null_forecast_and_watchdog_measurements_stay_unknown(
+        self, page, live_server
+    ):
+        forecast_at = datetime.now().astimezone() + timedelta(hours=1)
+        forecast = {
+            "forecast": [{
+                "dt": forecast_at.isoformat(),
+                "temp_c": None,
+                "rain_mm": None,
+                "wind_ms": None,
+                "description": "Clearing",
+                "icon": None,
+            }],
+            "timezone": "Europe/Berlin",
+            "source": "live",
+            "age_s": 30,
+        }
+        watchdog = {
+            "enabled": True,
+            "state": "monitoring",
+            "last_check": datetime.now().astimezone().isoformat(),
+            "last_weather": {
+                "description": "Partial observation",
+                "rain_mm": None,
+                "wind_ms": None,
+            },
+        }
+        _open_gui(page, live_server, forecast=forecast, watchdog=watchdog)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+
+        assert conditions.locator(".forecast-temperature").inner_text() == "— °C"
+        assert conditions.locator(".measurement-rain strong").inner_text() == "— mm/h"
+        assert conditions.locator(".measurement-wind strong").inner_text() == "— m/s"
+        assert conditions.locator(".watchdog-detail").inner_text() == (
+            "Partial observation · — mm/h rain · — m/s wind"
+        )
+        assert "0.0" not in conditions.inner_text()
+
+    def test_cached_forecast_keeps_values_and_marks_refresh_failure(
+        self, page, live_server
+    ):
+        now = datetime.now().astimezone()
+        forecast = {
+            "forecast": [{
+                "dt": (now + timedelta(hours=1)).isoformat(),
+                "temp_c": 6,
+                "rain_mm": 0.1,
+                "wind_ms": 3,
+                "description": "Cloudy",
+                "icon": "3",
+            }],
+            "timezone": "Europe/Berlin",
+            "fetched_at": (now - timedelta(hours=4)).isoformat(),
+            "source": "cached",
+            "age_s": 14400,
+            "error": "Open-Meteo is unavailable",
+        }
+        _open_gui(page, live_server, forecast=forecast)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+
+        conditions.locator(".forecast-status").get_by_text(
+            "Cached forecast", exact=True
+        ).wait_for(timeout=5000)
+        conditions.get_by_text("Forecast refresh failed: Open-Meteo is unavailable").wait_for(
+            timeout=5000
+        )
+        conditions.locator(".forecast-temperature").get_by_text(
+            "6.0 °C", exact=True
+        ).wait_for(timeout=5000)
+
+    def test_missing_forecast_is_not_rendered_as_zero(self, page, live_server):
+        forecast = {
+            "forecast": [],
+            "daily": {},
+            "timezone": "Europe/Berlin",
+            "source": "cached",
+            "age_s": 7200,
+            "error": "Open-Meteo is unavailable",
+        }
+        _open_gui(page, live_server, forecast=forecast)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+
+        conditions.locator(".forecast-status").get_by_text(
+            "Forecast unavailable", exact=True
+        ).wait_for(timeout=5000)
+        assert "0.0 mm/h" not in conditions.inner_text()
+        assert "0.0 m/s" not in conditions.inner_text()
+
+    def test_failed_weather_endpoints_are_reported_as_unavailable(self, page, live_server):
+        _mock_app_api(page)
+        _error_route(page, "**/api/planner/forecast", "Forecast endpoint failed")
+        _error_route(page, "**/api/watchdog/status", "Watchdog endpoint failed")
+        page.goto(f"{live_server}/#overview")
+        page.locator("body").wait_for(state="visible", timeout=5000)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+
+        conditions.locator(".forecast-status").get_by_text(
+            "Forecast unavailable", exact=True
+        ).wait_for(timeout=5000)
+        conditions.get_by_text("Forecast endpoint failed", exact=False).wait_for(
+            timeout=5000
+        )
+        conditions.locator(".watchdog-block").get_by_text(
+            "Weather unavailable", exact=True
+        ).wait_for(timeout=5000)
+        conditions.get_by_text("Watchdog endpoint failed", exact=False).wait_for(
+            timeout=5000
+        )
+
+    def test_refresh_failure_downgrades_previously_live_forecast_to_cached(
+        self, page, live_server
+    ):
+        now = datetime.now().astimezone()
+        forecast = {
+            "forecast": [{
+                "dt": (now + timedelta(hours=1)).isoformat(),
+                "temp_c": 7,
+                "rain_mm": 0,
+                "wind_ms": 1,
+                "description": "Clear",
+                "icon": "0",
+            }],
+            "daily": {},
+            "timezone": "Europe/Berlin",
+            "fetched_at": now.isoformat(),
+            "source": "live",
+            "age_s": 1,
+            "error": None,
+        }
+        _mock_app_api(page, forecast=forecast)
+        _sequence_route(
+            page,
+            "**/api/planner/forecast",
+            [forecast, {"detail": "Open-Meteo refresh failed"}],
+            statuses=[200, 503],
+        )
+        page.goto(f"{live_server}/#overview")
+        page.locator("body").wait_for(state="visible", timeout=5000)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        conditions.locator(".forecast-status").get_by_text(
+            "Live forecast", exact=True
+        ).wait_for(timeout=5000)
+
+        page.locator('[data-action="refresh"]').click()
+
+        conditions.locator(".forecast-status").get_by_text(
+            "Cached forecast", exact=True
+        ).wait_for(timeout=5000)
+        conditions.locator(".forecast-temperature").get_by_text(
+            "7.0 °C", exact=True
+        ).wait_for(timeout=5000)
+        conditions.get_by_text("Open-Meteo refresh failed", exact=False).wait_for(
+            timeout=5000
+        )
+
+    def test_smart_mode_applies_configured_protections(self, page, live_server):
+        config = {
+            "enabled": True,
+            "hedgehog_protection": True,
+            "dew_avoidance_enabled": True,
+            "dew_avoidance_auto": False,
+            "dew_avoidance_hours_after_sunrise": 1.5,
+            "heat_stress_protection": True,
+            "heat_stress_temp_celsius": 28,
+            "heat_stress_no_mow_start_hour": 11,
+            "heat_stress_no_mow_end_hour": 17,
+            "heat_stress_interval_days": 3,
+        }
+        _open_gui(page, live_server, config=config)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        conditions.locator('[data-protection="hedgehog_protection"]').get_by_text(
+            "On", exact=True
+        ).wait_for(timeout=5000)
+        conditions.locator('[data-protection="dew_avoidance_enabled"]').get_by_text(
+            "Fixed 1.5 h delay after sunrise.", exact=True
+        ).wait_for(timeout=5000)
+        conditions.locator('[data-protection="heat_stress_protection"]').get_by_text(
+            "On hot days", exact=False
+        ).wait_for(timeout=5000)
+
+    def test_classic_mode_shows_forecast_but_hides_planner_protections(
+        self, page, live_server
+    ):
+        classic_status = {**STATUS_MOWING, "control_mode": "classic"}
+        config = {"enabled": False, "hedgehog_protection": True}
+        _open_gui(page, live_server, status=classic_status, config=config)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        conditions.locator(".forecast-block").get_by_text(
+            "Hourly forecast", exact=True
+        ).wait_for(timeout=5000)
+        conditions.locator(".watchdog-block").get_by_text("Classic mode", exact=False).wait_for(
+            timeout=5000
+        )
+        assert conditions.locator(".protection-block").count() == 0
+        assert "Saved settings are inactive in Classic mode." not in conditions.inner_text()
+
+    def test_winter_mode_pauses_watchdog_and_planner_protections(self, page, live_server):
+        config = {"enabled": True, "hedgehog_protection": True}
+        winter = {**WINTER_ENTER, "winter_mode": True, "advice": None}
+        _open_gui(page, live_server, config=config, winter=winter)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        conditions.get_by_text("Paused for winter", exact=True).wait_for(timeout=5000)
+        conditions.locator('[data-protection="hedgehog_protection"]').get_by_text(
+            "Paused", exact=True
+        ).wait_for(timeout=5000)
+
+    @pytest.mark.parametrize("width", [360, 390, 768, 1280])
+    def test_conditions_fit_mobile_tablet_and_desktop_widths(
+        self, page, live_server, width
+    ):
+        page.set_viewport_size({"width": width, "height": 900})
+        now = datetime.now().astimezone()
+        forecast = {
+            "forecast": [{
+                "dt": (now + timedelta(hours=1)).isoformat(),
+                "temp_c": 8,
+                "rain_mm": 1.2,
+                "wind_ms": 8.5,
+                "description": "Partly cloudy with periods of strong wind",
+                "icon": "2",
+            }],
+            "timezone": "Europe/Berlin",
+            "source": "live",
+            "age_s": 30,
+        }
+        _open_gui(page, live_server, forecast=forecast)
+        conditions = _visible_section(page, "overview").locator(".garden-conditions")
+        conditions.get_by_text(
+            "Partly cloudy with periods of strong wind", exact=False
+        ).wait_for(timeout=5000)
+        dimensions = page.evaluate(
+            """() => ({
+                scroll: document.documentElement.scrollWidth,
+                client: document.documentElement.clientWidth
+            })"""
+        )
+        assert dimensions["scroll"] <= dimensions["client"] + 1
+
+    def test_public_sans_and_bootstrap_icons_load_without_external_requests(
+        self, page, live_server
+    ):
+        external_requests = []
+        page.on(
+            "request",
+            lambda request: external_requests.append(request.url)
+            if not request.url.startswith(live_server)
+            else None,
+        )
+        _open_gui(page, live_server)
+        assets = page.evaluate(
+            """async () => {
+                await document.fonts.load('15px "Public Sans"');
+                await document.fonts.ready;
+                const icon = document.querySelector('#nav .bi');
+                const iconContent = getComputedStyle(icon, '::before').content;
+                return {
+                    family: getComputedStyle(document.body).fontFamily,
+                    fontLoaded: document.fonts.check('15px "Public Sans"'),
+                    iconFamily: getComputedStyle(icon, '::before').fontFamily,
+                    iconContent
+                };
+            }"""
+        )
+
+        assert "Public Sans" in assets["family"]
+        assert assets["fontLoaded"]
+        assert "bootstrap-icons" in assets["iconFamily"]
+        assert assets["iconContent"] not in ("none", "normal")
+        assert external_requests == []
 
 
 class TestCommands:
@@ -542,6 +982,411 @@ class TestCommands:
 
 
 class TestPlanning:
+    def test_classic_mode_does_not_show_persisted_smart_plan(self, page, live_server):
+        stale_plan = {
+            **PLANNER_STATUS,
+            "enabled": False,
+            "state": "idle",
+            "source": "cached",
+            "days": [{
+                "date": "2026-11-12",
+                "decision": "session",
+                "reason": "A previous Smart plan",
+                "sessions": [],
+                "detail": {},
+            }],
+        }
+        _open_gui(
+            page,
+            live_server,
+            "planning",
+            status={**STATUS_MOWING, "connected": False, "control_mode": "classic"},
+            config={"enabled": False, "adaptive_enabled": False},
+            planner=stale_plan,
+        )
+        planning = _visible_section(page, "planning")
+
+        planning.get_by_role("tab", name="Calendar", exact=True).wait_for(
+            timeout=5000
+        )
+        assert planning.get_by_role("tab", name="Calendar").get_attribute(
+            "aria-selected"
+        ) == "true"
+        planning.get_by_role("tab", name="Weather watchdog", exact=True).wait_for(
+            timeout=5000
+        )
+        assert planning.get_by_role("tab", name="Upcoming week", exact=True).count() == 0
+        assert planning.get_by_role("tab", name="Rules & windows", exact=True).count() == 0
+        assert "A previous Smart plan" not in planning.inner_text()
+        assert planning.get_by_text("Why this plan?", exact=True).count() == 0
+
+    def test_classic_watchdog_save_preserves_smart_configuration(self, page, live_server):
+        config = {
+            "enabled": False,
+            "adaptive_enabled": True,
+            "adaptive_session_hours": 3.5,
+            "available_windows": [{"day": 1, "start_hour": 8, "end_hour": 12}],
+            "target_hours_per_day": 2.0,
+            "max_rain_mm_h": 0.5,
+            "max_wind_speed_ms": 10.0,
+            "watchdog_enabled": False,
+            "watchdog_interval_minutes": 5,
+            "watchdog_dry_delay_minutes": 15,
+        }
+        disconnected = {**CONNECTED, "connected": False}
+        classic_status = {**STATUS_MOWING, "connected": False, "control_mode": "classic"}
+        _open_gui(
+            page,
+            live_server,
+            "planning/watchdog",
+            connection=disconnected,
+            status=classic_status,
+            config=config,
+        )
+        planning = _visible_section(page, "planning")
+        assert "Mowing windows" not in planning.inner_text()
+        planning.get_by_text("Watchdog settings can be saved while offline", exact=False).wait_for(
+            timeout=5000
+        )
+        planning.get_by_label("Park the mower during bad weather").check()
+        planning.get_by_text("cannot send park or resume commands", exact=False).wait_for(
+            timeout=5000
+        )
+
+        submitted = []
+        saved_config = dict(config)
+
+        def save_config(route):
+            if route.request.method == "POST":
+                payload = route.request.post_data_json
+                submitted.append(payload)
+                saved_config.update(payload)
+                route.fulfill(json={"status": "ok", "enabled": False})
+            else:
+                route.fulfill(json=saved_config)
+
+        page.route("**/api/planner/config", save_config)
+        planning.get_by_role("button", name="Save watchdog settings", exact=True).click()
+        page.get_by_text("Settings saved.", exact=True).wait_for(timeout=5000)
+
+        assert len(submitted) == 1
+        assert submitted[0]["enabled"] is False
+        assert submitted[0]["watchdog_enabled"] is True
+        assert submitted[0]["available_windows"] == config["available_windows"]
+        assert submitted[0]["adaptive_enabled"] is True
+        assert submitted[0]["adaptive_session_hours"] == 3.5
+
+    def test_disconnected_classic_calendar_is_unavailable_and_read_only(
+        self, page, live_server
+    ):
+        disconnected = {**CONNECTED, "connected": False}
+        classic_status = {**STATUS_MOWING, "connected": False, "control_mode": "classic"}
+        _mock_app_api(
+            page,
+            connection=disconnected,
+            status=classic_status,
+            config={"enabled": False},
+        )
+        _error_route(page, "**/api/schedule", "Not connected to any mower", status=400)
+        page.goto(f"{live_server}/#planning/calendar")
+        page.locator("body").wait_for(state="visible", timeout=5000)
+        planning = _visible_section(page, "planning")
+
+        planning.get_by_text("Calendar unavailable", exact=False).wait_for(timeout=5000)
+        assert planning.get_by_role("button", name="Add task", exact=True).count() == 0
+        assert planning.locator('[data-action="mode-switch"]').is_disabled()
+        planning.get_by_role("button", name="Refresh", exact=True).wait_for(timeout=5000)
+
+    def test_calendar_keeps_last_known_snapshot_read_only_after_disconnect(
+        self, page, live_server
+    ):
+        disconnected = {**CONNECTED, "connected": False}
+        classic_status = {**STATUS_MOWING, "control_mode": "classic"}
+        cached_status = {**classic_status, "connected": False, "source": "cached", "age_s": 300}
+        schedule = {
+            "owner": "classic",
+            "placeholder": False,
+            "task_count": 1,
+            "tasks": [{
+                "start_time": "09:00",
+                "start_seconds": 32400,
+                "duration_seconds": 7200,
+                "duration_str": "2 h",
+                "monday": True,
+                "tuesday": False,
+                "wednesday": False,
+                "thursday": False,
+                "friday": False,
+                "saturday": False,
+                "sunday": False,
+            }],
+        }
+        _mock_app_api(
+            page,
+            connection=CONNECTED,
+            status=classic_status,
+            config={"enabled": False},
+            schedule=schedule,
+        )
+        _sequence_route(page, "**/api/connection", [CONNECTED, disconnected])
+        _sequence_route(page, "**/api/status", [classic_status, cached_status])
+        _sequence_route(
+            page,
+            "**/api/schedule",
+            [schedule, {"detail": "Not connected to any mower"}],
+            statuses=[200, 400],
+        )
+        page.goto(f"{live_server}/#planning/calendar")
+        page.locator("body").wait_for(state="visible", timeout=5000)
+        planning = _visible_section(page, "planning")
+        planning.get_by_text("Live from mower", exact=True).wait_for(timeout=5000)
+
+        planning.get_by_role("button", name="Refresh", exact=True).click()
+
+        planning.get_by_text("Last known", exact=True).wait_for(timeout=5000)
+        assert planning.get_by_label("Task 1 start").is_disabled()
+        assert planning.get_by_role("button", name="Add task", exact=True).is_disabled()
+        assert planning.locator('[data-action="mode-switch"]').is_disabled()
+        planning.get_by_text("Not connected to any mower", exact=False).wait_for(timeout=5000)
+
+    def test_classic_calendar_restore_confirms_and_verifies_backup(self, page, live_server):
+        backup = {
+            "backup_id": "b-restore",
+            "taken_at": "2026-11-18T08:00:00+01:00",
+            "task_count": 1,
+        }
+        current_schedule = {"owner": "classic", "placeholder": True, "task_count": 0, "tasks": []}
+        restored_schedule = {
+            "owner": "classic",
+            "placeholder": False,
+            "task_count": 1,
+            "tasks": [{
+                "start_time": "09:00",
+                "start_seconds": 32400,
+                "duration_seconds": 7200,
+                "duration_str": "2 h",
+                "monday": True,
+                "tuesday": False,
+                "wednesday": False,
+                "thursday": False,
+                "friday": False,
+                "saturday": False,
+                "sunday": False,
+            }],
+        }
+        _mock_app_api(
+            page,
+            status={**STATUS_MOWING, "control_mode": "classic"},
+            config={"enabled": False},
+            schedule=current_schedule,
+            schedule_backup=backup,
+        )
+        _sequence_route(page, "**/api/schedule", [current_schedule, restored_schedule])
+        submitted = []
+
+        def restore(route):
+            submitted.append(route.request.post_data_json)
+            route.fulfill(json={"backup_id": "b-restore", "verified": True, "task_count": 1})
+
+        page.route("**/api/schedule/restore", restore)
+        page.goto(f"{live_server}/#planning/calendar")
+        page.locator("body").wait_for(state="visible", timeout=5000)
+        planning = _visible_section(page, "planning")
+        planning.get_by_role("button", name="Restore saved calendar", exact=False).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("heading", name="Restore saved calendar?", exact=True).wait_for(
+            timeout=5000
+        )
+        dialog.get_by_role("button", name="Restore calendar", exact=True).click()
+
+        page.get_by_text("Saved calendar restored and verified.", exact=True).wait_for(
+            timeout=5000
+        )
+        assert submitted == [{"backup_id": "b-restore"}]
+        assert planning.get_by_label("Task 1 start").input_value() == "09:00"
+
+    @pytest.mark.parametrize(
+        ("adaptive", "expected_lawn"),
+        [
+            (False, "Fixed target 4 h per mowing day · every 2 days"),
+            (True, "Adaptive growth · 3 h per session at peak · every 2 days at peak"),
+        ],
+    )
+    def test_week_calendar_shows_all_sessions_and_selected_day_details(
+        self, page, live_server, adaptive, expected_lawn
+    ):
+        runtime_requests = []
+
+        def record_runtime_request(request):
+            if "/api/runtime_estimate?" in request.url:
+                runtime_requests.append(request.url)
+
+        def phase_estimate(route):
+            duration_hours = float(route.request.url.rsplit("duration_hours=", 1)[1])
+            total_s = round(duration_hours * 3600)
+            mowing_s = round(total_s * 2 / 3)
+            searching_s = round(total_s / 9)
+            charging_s = total_s - mowing_s - searching_s
+            segments = [
+                {"kind": "mowing", "duration_s": mowing_s},
+                {"kind": "searching", "duration_s": searching_s},
+                {"kind": "charging", "duration_s": charging_s},
+            ]
+            route.fulfill(json={
+                "data_source": "statistics",
+                "sample_count": 21,
+                "projection": {
+                    "duration_hours": duration_hours,
+                    "estimated_mowing_hours": round(mowing_s / 3600, 2),
+                    "estimated_charging_hours": round(charging_s / 3600, 2),
+                    "estimated_searching_hours": round(searching_s / 3600, 2),
+                    "estimated_charge_stops": 1,
+                    "segments": segments,
+                },
+            })
+
+        page.on("request", record_runtime_request)
+        first_session = {
+            **PLANNER_STATUS["days"][1]["sessions"][0],
+            "window_s": 8100,
+        }
+        second_session = {
+            "start_at": "2026-11-19T14:00:00+01:00",
+            "end_at": "2026-11-19T16:00:00+01:00",
+            "mowing_s": 3600,
+            "window_s": 7200,
+        }
+        plan = {
+            **PLANNER_STATUS,
+            "summary": {
+                "session_count": 2,
+                "cutting_s": 9000,
+                "next_start_at": first_session["start_at"],
+            },
+            "days": [
+                {
+                    **PLANNER_STATUS["days"][1],
+                    "reason": "Good — clear sky",
+                    "detail": {
+                        "session_count": 2,
+                        "scheduled_mowing_s": 9000,
+                        "scheduled_window_s": 15300,
+                    },
+                    "sessions": [first_session, second_session],
+                },
+                {
+                    "date": "2026-11-20",
+                    "decision": "rain",
+                    "reason": "Weather unsuitable for mowing",
+                    "detail": {"temp_c": 3.9, "min_temp_c": 5.0},
+                    "sessions": [],
+                },
+            ],
+        }
+        config = {
+            "enabled": True,
+            "adaptive_enabled": adaptive,
+            "target_hours_per_day": 4,
+            "mowing_interval_days": 2,
+            "adaptive_session_hours": 3,
+            "adaptive_peak_interval_days": 2,
+            "min_temp_celsius": 5.0,
+            "max_rain_mm_h": 0.5,
+            "max_wind_speed_ms": 8.0,
+        }
+        forecast = {
+            "daily": {
+                "2026-11-19": {
+                    "temp_max_c": 9.0,
+                    "temp_min_c": 6.0,
+                    "precip_mm": 0.0,
+                    "wind_max_ms": 2.8,
+                    "sunrise": "2026-11-19T07:40:00+01:00",
+                    "sunset": "2026-11-19T16:10:00+01:00",
+                },
+                "2026-11-20": {
+                    "temp_max_c": 4.0,
+                    "temp_min_c": 2.0,
+                    "precip_mm": 1.2,
+                    "wind_max_ms": 5.0,
+                },
+            },
+            "timezone": "Europe/Berlin",
+            "source": "demo",
+            "age_s": 1,
+        }
+        _open_gui(
+            page,
+            live_server,
+            "planning",
+            planner=plan,
+            config=config,
+            forecast=forecast,
+            runtime_estimate=phase_estimate,
+        )
+        planning = _visible_section(page, "planning")
+        slots = planning.locator(
+            '.week-day > button[data-arg="2026-11-19"] .slot'
+        )
+
+        slots.nth(1).wait_for(timeout=5000)
+        assert slots.count() == 2
+        assert "1 h 30 m mowing" in slots.nth(0).inner_text()
+        assert "1 h mowing" in slots.nth(1).inner_text()
+
+        first_day_button = planning.locator(
+            '.week-day > button[data-arg="2026-11-19"]'
+        )
+        assert first_day_button.get_attribute("aria-pressed") == "true"
+        details = planning.locator("#planning-day-detail")
+        details.get_by_text("Good — clear sky", exact=True).wait_for(timeout=5000)
+        details.get_by_text("10:00 – 12:15", exact=True).wait_for(timeout=5000)
+        details.get_by_text("14:00 – 16:00", exact=True).wait_for(timeout=5000)
+        details.get_by_text("2 h 30 m", exact=True).wait_for(timeout=5000)
+        details.get_by_text("4 h 15 m", exact=True).wait_for(timeout=5000)
+        details.get_by_text("High 9.0°C / low 6.0°C", exact=False).wait_for(timeout=5000)
+        details.get_by_text("Max rain 0.5 mm/h", exact=False).wait_for(timeout=5000)
+        details.get_by_text(expected_lawn, exact=True).wait_for(timeout=5000)
+        phase_sessions = details.locator(".plan-phase-session")
+        phase_sessions.nth(1).locator(".plan-phase-timeline").wait_for(timeout=5000)
+        assert phase_sessions.count() == 2
+        phase_sessions.nth(0).get_by_text("1.50 h", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("0.50 h", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("0.25 h", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("1", exact=True).wait_for(timeout=5000)
+        phase_sessions.nth(0).get_by_text("21 samples", exact=False).wait_for(timeout=5000)
+        assert phase_sessions.nth(0).locator(".plan-phase-timeline").get_attribute(
+            "aria-label"
+        ) == "Estimated phases: mowing 1 h 30 m, searching 15 m, charging 30 m"
+        assert sorted(url.rsplit("duration_hours=", 1)[1] for url in runtime_requests) == [
+            "2.0000",
+            "2.2500",
+        ]
+
+        second_day_button = planning.locator(
+            '.week-day > button[data-arg="2026-11-20"]'
+        )
+        second_day_button.click()
+        assert second_day_button.get_attribute("aria-pressed") == "true"
+        assert first_day_button.get_attribute("aria-pressed") == "false"
+        details.get_by_text("Weather unsuitable for mowing", exact=True).wait_for(
+            timeout=5000
+        )
+        details.get_by_text("No session planned", exact=True).wait_for(timeout=5000)
+        details.get_by_text("High 4.0°C / low 2.0°C", exact=False).wait_for(timeout=5000)
+        assert len(runtime_requests) == 2
+
+    def test_phase_estimate_explains_when_history_is_insufficient(self, page, live_server):
+        _open_gui(page, live_server, "planning")
+        details = _visible_section(page, "planning").locator("#planning-day-detail")
+
+        details.get_by_text(
+            "Not enough observed data for a phase estimate.", exact=False
+        ).wait_for(timeout=5000)
+        details.get_by_text("Source: available history.", exact=False).wait_for(
+            timeout=5000
+        )
+
     def test_zero_session_plan_is_successful_but_not_empty_success(
         self, page, live_server
     ):
@@ -567,8 +1412,9 @@ class TestPlanning:
         _open_gui(page, live_server, "planning", planner=zero_plan)
         planning = _visible_section(page, "planning")
 
-        planning.get_by_text("Too cold", exact=False).wait_for(timeout=5000)
-        planning.get_by_text("No window", exact=False).wait_for(timeout=5000)
+        decisions = planning.get_by_role("table")
+        decisions.get_by_text("Too cold", exact=False).wait_for(timeout=5000)
+        decisions.get_by_text("No window", exact=False).wait_for(timeout=5000)
         planning.get_by_text("no suitable sessions", exact=False).wait_for(timeout=5000)
         assert "2 upcoming sessions" not in planning.inner_text()
 
@@ -618,6 +1464,58 @@ class TestPlanning:
         )
         assert dimensions["scroll"] <= dimensions["client"] + 1
 
+    def test_weather_failure_shows_summary_and_timestamped_hourly_details(
+        self, page, live_server
+    ):
+        target_date = (datetime.now().astimezone().date() + timedelta(days=1)).isoformat()
+        plan = {
+            **PLANNER_STATUS,
+            "days": [{
+                "date": target_date,
+                "decision": "rain",
+                "reason": "Weather unsuitable for mowing",
+                "detail": {
+                    "temp_c": 3.9,
+                    "min_temp_c": 5.0,
+                    "rain_mm": 1.2,
+                    "max_rain_mm_h": 0.5,
+                    "weather_failures": [
+                        {"at": f"{target_date}T08:00:00", "rain_mm": 0.6, "temp_c": 3.9},
+                        {"at": f"{target_date}T09:00:00", "rain_mm": 0.9, "temp_c": 4.1},
+                        {"at": f"{target_date}T10:00:00", "rain_mm": 1.2, "temp_c": 4.5},
+                    ],
+                },
+                "sessions": [],
+            }],
+        }
+        _open_gui(page, live_server, "planning/week", planner=plan)
+        planning = _visible_section(page, "planning")
+
+        day_details = planning.locator("#planning-day-detail")
+        day_details.get_by_text("Weather unsuitable for mowing", exact=True).wait_for(
+            timeout=5000
+        )
+        evidence = planning.locator(".plan-evidence")
+        evidence.get_by_text("Minimum temperature 3.9°C (limit 5.0°C)", exact=False).wait_for(
+            timeout=5000
+        )
+        evidence.get_by_text("Rain up to 1.2 mm/h (limit 0.5 mm/h)", exact=False).wait_for(
+            timeout=5000
+        )
+
+        details = day_details.locator(".plan-weather-details")
+        summary = details.locator("summary")
+        summary.get_by_text("Hourly details (3 periods)", exact=True).wait_for(
+            timeout=5000
+        )
+        assert details.locator("li").count() == 3
+        assert not details.locator("li").first.is_visible()
+        summary.click()
+        assert details.locator("li").first.is_visible()
+        assert details.locator("li time").first.get_attribute("datetime") == (
+            f"{target_date}T08:00:00"
+        )
+
     def test_adaptive_growth_replaces_the_daily_target(self, page, live_server):
         _open_gui(page, live_server)
         overview = _visible_section(page, "overview")
@@ -627,6 +1525,33 @@ class TestPlanning:
         )
         assert "Session due at" in overview.inner_text()
         assert "Daily target of" not in overview.inner_text()
+
+    def test_tab_refresh_preserves_unsaved_planning_rules(self, page, live_server):
+        config = {
+            "enabled": True,
+            "adaptive_enabled": False,
+            "available_windows": [],
+            "target_hours_per_day": 2,
+            "mowing_interval_days": 2,
+            "min_duration_minutes": 30,
+            "max_duration_minutes": 180,
+        }
+        _open_gui(page, live_server, "planning/rules", config=config)
+        planning = _visible_section(page, "planning")
+        target = planning.get_by_label("Target mowing per day (h)")
+        target.fill("3.5")
+        planning.get_by_text("Unsaved changes", exact=True).wait_for(timeout=5000)
+
+        page.get_by_role("tab", name="Upcoming week", exact=True).click()
+        page.wait_for_timeout(100)
+        page.get_by_role("tab", name="Rules & windows", exact=True).click()
+        page.wait_for_timeout(100)
+
+        target = _visible_section(page, "planning").get_by_label(
+            "Target mowing per day (h)"
+        )
+        assert target.input_value() == "3.5"
+        assert "Unsaved changes" in _visible_section(page, "planning").inner_text()
 
     def test_failed_plan_keeps_cached_evidence_and_forecast_error(self, page, live_server):
         failed = {
@@ -653,17 +1578,35 @@ class TestPlanning:
         )
         assert "previous plan remains visible" in planning.inner_text()
 
-    def test_smart_mode_locks_firmware_calendar_edits(self, page, live_server):
-        _open_gui(page, live_server, "planning/calendar")
+    def test_smart_mode_keeps_mower_schedule_status_out_of_primary_tabs(
+        self, page, live_server
+    ):
+        _open_gui(
+            page,
+            live_server,
+            "planning/rules",
+            schedule={"owner": "smart", "placeholder": True, "task_count": 1, "tasks": []},
+            schedule_backup={
+                "backup_id": "b-smart",
+                "taken_at": "2026-11-18T08:00:00+01:00",
+                "task_count": 2,
+            },
+        )
         planning = _visible_section(page, "planning")
 
-        planning.get_by_text("planner owns the firmware calendar", exact=False).wait_for(
+        planning.get_by_role("tab", name="Upcoming week", exact=True).wait_for(
             timeout=5000
         )
-        planning.get_by_text("placeholder task", exact=False).wait_for(timeout=5000)
-        save = planning.get_by_role("button", name="Save calendar", exact=False)
-        if save.count():
-            assert save.is_disabled()
+        assert planning.get_by_role("tab", name="Rules & windows", exact=True).count() == 1
+        assert planning.get_by_role("tab", name="Calendar", exact=True).count() == 0
+        planning.get_by_role("heading", name="Mower schedule & recovery").wait_for(
+            timeout=5000
+        )
+        planning.get_by_text("Planner placeholder verified", exact=False).wait_for(
+            timeout=5000
+        )
+        planning.get_by_text("2 saved tasks", exact=False).wait_for(timeout=5000)
+        assert planning.get_by_role("button", name="Save calendar", exact=False).count() == 0
 
     def test_failed_mode_transition_names_step_and_keeps_recovery(
         self, page, live_server
@@ -673,27 +1616,27 @@ class TestPlanning:
             "recoverable": True,
             "backup_id": "b-1",
         }
+        backup = {"backup_id": "b-1", "task_count": 2, "taken_at": "2026-11-18T08:00:00+01:00"}
+        submitted = []
 
         def fail_transition(route):
-            if route.request.method == "POST":
-                route.fulfill(status=409, json=failure)
-            else:
-                route.fulfill(json={"enabled": True, "adaptive_enabled": True})
+            submitted.append(route.request.post_data_json)
+            route.fulfill(status=409, json=failure)
 
-        _open_gui(page, live_server, "planning")
-        page.route("**/api/planner/config", fail_transition)
-        page.route("**/api/schedule/restore", lambda route: route.fulfill(status=409, json=failure))
+        _open_gui(page, live_server, "planning", schedule_backup=backup)
+        page.route("**/api/planner/mode", fail_transition)
         planning = _visible_section(page, "planning")
         planning.get_by_role("button", name="Switch to Classic", exact=False).click()
         dialog = page.get_by_role("dialog")
-        dialog.get_by_text("recoverable copy", exact=False).wait_for(timeout=5000)
-        dialog.get_by_role("button", name="Switch to Classic", exact=True).click()
+        dialog.get_by_text("saved tasks", exact=False).wait_for(timeout=5000)
+        dialog.get_by_role("button", name="Switch and restore saved calendar", exact=True).click()
 
         dialog.get_by_text("write", exact=False).wait_for(timeout=5000)
         dialog.get_by_text("failed", exact=False).wait_for(timeout=5000)
-        dialog.get_by_role("button", name="Restore my saved calendar", exact=False).wait_for(
+        dialog.get_by_role("button", name="Retry", exact=True).wait_for(
             timeout=5000
         )
+        assert submitted == [{"target_mode": "classic", "restore_calendar": True, "backup_id": "b-1"}]
 
 
 class TestActivity:
@@ -721,6 +1664,49 @@ class TestActivity:
         activity.get_by_text("1 h 30 m", exact=False).wait_for(timeout=5000)
         activity.get_by_text("2 h 20 m elapsed", exact=False).wait_for(timeout=5000)
         activity.get_by_text("Complete", exact=False).wait_for(timeout=5000)
+
+    def test_blade_usage_reset_requires_confirmation_and_refreshes_counter(
+        self, page, live_server
+    ):
+        submitted = []
+
+        def reset_blade(route):
+            submitted.append(route.request.method)
+            route.fulfill(
+                status=200,
+                json={
+                    "status": "ok",
+                    "action": "reset_blade_usage",
+                    "message": "Blade Usage Timer reset.",
+                },
+            )
+
+        page.route("**/api/command/reset_blade_usage", reset_blade)
+        _sequence_route(
+            page,
+            "**/api/statistics",
+            [
+                {"cutting_blade_usage_hours": 84.2, "blade_wear_pct": 42.1},
+                {"cutting_blade_usage_hours": 0, "blade_wear_pct": 0},
+            ],
+        )
+        _open_gui(page, live_server, "activity/performance")
+        activity = _visible_section(page, "activity")
+        activity.get_by_text("84.2 h", exact=True).wait_for(timeout=5000)
+
+        activity.get_by_role("button", name="Reset blade usage", exact=False).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("heading", name="Reset blade usage?", exact=True).wait_for(
+            timeout=5000
+        )
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        assert submitted == []
+
+        activity.get_by_role("button", name="Reset blade usage", exact=False).click()
+        dialog.get_by_role("button", name="Reset blade usage", exact=True).click()
+        page.get_by_text("Blade Usage Timer reset.", exact=True).wait_for(timeout=5000)
+        activity.get_by_text("0 h", exact=True).wait_for(timeout=5000)
+        assert submitted == ["POST"]
 
     def test_unsupported_event_history_is_hidden(self, page, live_server):
         _open_gui(page, live_server, "activity", events={"supported": False})
@@ -762,7 +1748,7 @@ class TestWinterMode:
         dialog.get_by_text("does not stop or store the mower", exact=False).wait_for(
             timeout=5000
         )
-        dialog.get_by_text("firmware calendar", exact=False).wait_for(timeout=5000)
+        dialog.get_by_text("mower schedule is unchanged", exact=False).wait_for(timeout=5000)
         assert start_requests == []
         dialog.get_by_role("button", name="Enter winter mode", exact=True).wait_for(
             timeout=5000
@@ -846,6 +1832,61 @@ class TestWinterMode:
             timeout=5000
         )
 
+    def test_active_winter_mode_applies_frost_theme_and_layered_snow(
+        self, page, live_server
+    ):
+        active = {
+            **WINTER_ENTER,
+            "winter_mode": True,
+            "since": "2026-11-15",
+            "advice": None,
+        }
+        _open_gui(page, live_server, winter=active)
+        _visible_section(page, "overview")
+
+        assert page.locator("body").evaluate(
+            "element => element.classList.contains('winter-mode')"
+        )
+        theme_paper = page.locator("body").evaluate(
+            """element => ({
+                winter: getComputedStyle(element).getPropertyValue('--paper').trim(),
+                normal: getComputedStyle(document.documentElement).getPropertyValue('--paper').trim()
+            })"""
+        )
+        assert theme_paper["winter"]
+        assert theme_paper["winter"] != theme_paper["normal"]
+        flakes = page.locator("#snow i")
+        assert flakes.count() == 96
+        sizes = set(flakes.evaluate_all(
+            "elements => elements.map(element => getComputedStyle(element).width)"
+        ))
+        assert {"3px", "6px", "10px"}.issubset(sizes)
+        positions = flakes.evaluate_all(
+            "elements => elements.map(element => Number.parseFloat(element.style.left))"
+        )
+        assert len({round(position, 1) for position in positions}) > 80
+        assert min(positions) < 10 and max(positions) > 90
+        sway_values = flakes.evaluate_all(
+            "elements => elements.map(element => element.style.getPropertyValue('--flake-sway-b'))"
+        )
+        assert len(set(sway_values)) > 80
+
+    def test_snow_opt_out_keeps_winter_theme(self, page, live_server):
+        page.add_init_script("localStorage.setItem('gui-snow', 'off')")
+        active = {
+            **WINTER_ENTER,
+            "winter_mode": True,
+            "since": "2026-11-15",
+            "advice": None,
+        }
+        _open_gui(page, live_server, winter=active)
+        _visible_section(page, "overview")
+
+        assert page.locator("body").evaluate(
+            "element => element.classList.contains('winter-mode')"
+        )
+        assert page.locator("#snow i").count() == 0
+
     def test_reduced_motion_suppresses_snow(self, page, live_server):
         page.emulate_media(reduced_motion="reduce")
         active = {
@@ -856,6 +1897,9 @@ class TestWinterMode:
         }
         _open_gui(page, live_server, winter=active)
         _visible_section(page, "overview")
+        assert page.locator("body").evaluate(
+            "element => element.classList.contains('winter-mode')"
+        )
         assert page.locator("#snow i").count() == 0
 
 
@@ -1021,7 +2065,7 @@ class TestReleaseMatrix:
             timeout=5000
         )
         if scenario == "parked" and not smart:
-            expected_text = "The mower follows its firmware calendar."
+            expected_text = "The mower follows its schedule."
         assert expected_text in overview.inner_text()
         chips = page.get_by_label("Global status")
         chips.get_by_text(f"{'Smart' if smart else 'Classic'} mode", exact=True).wait_for(
